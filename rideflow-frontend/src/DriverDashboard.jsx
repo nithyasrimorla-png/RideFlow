@@ -20,10 +20,12 @@ import {
   AlertCircle,
   LoaderCircle,
   Power,
+  Star,
 } from "lucide-react";
 
 const RIDE_API = "/rides";
 const DRIVER_API = "/drivers";
+const REVIEW_API = "/reviews";
 const REFRESH_INTERVAL = 15000;
 
 function getErrorMessage(error) {
@@ -292,11 +294,13 @@ export default function DriverDashboard({ user, onLogout }) {
   const [myRides, setMyRides] = useState([]);
 
   const [dashboardStats, setDashboardStats] = useState({
-    totalRides: 0,
-    completedRides: 0,
-    activeRides: 0,
-    totalEarnings: 0,
-  });
+  totalRides: 0,
+  completedRides: 0,
+  activeRides: 0,
+  totalEarnings: 0,
+  averageRating: 0,
+  totalReviews: 0,
+});
 
   const [workStatus, setWorkStatus] = useState("OFFLINE");
   const [loading, setLoading] = useState(true);
@@ -335,22 +339,29 @@ export default function DriverDashboard({ user, onLogout }) {
           availableResponse,
           myRidesResponse,
           dashboardResponse,
+          ratingSummaryResponse,
         ] = await Promise.all([
           api.get(`${RIDE_API}/available/${driverId}`),
           api.get(`${RIDE_API}/driver/${driverId}`),
           api.get(`${DRIVER_API}/${driverId}/dashboard`),
+          api
+            .get(`${REVIEW_API}/drivers/${driverId}/summary`)
+            .catch(() => ({ data: { averageRating: 0, totalReviews: 0 } })),
         ]);
 
         setAvailableRides(extractRides(availableResponse.data));
         setMyRides(extractRides(myRidesResponse.data));
 
         const stats = dashboardResponse.data || {};
+        const ratingSummary = ratingSummaryResponse.data || {};
 
         setDashboardStats({
           totalRides: Number(stats.totalRides) || 0,
           completedRides: Number(stats.completedRides) || 0,
           activeRides: Number(stats.activeRides) || 0,
           totalEarnings: Number(stats.totalEarnings) || 0,
+          averageRating: Number(ratingSummary.averageRating) || 0,
+          totalReviews: Number(ratingSummary.totalReviews) || 0,
         });
 
         const online =
@@ -685,6 +696,23 @@ export default function DriverDashboard({ user, onLogout }) {
             label="Total earnings"
             value={formatCurrency(dashboardStats.totalEarnings)}
             detail="From completed rides"
+          />
+
+          <StatCard
+            icon={Star}
+            label="Driver Rating"
+            value={
+              dashboardStats.totalReviews > 0
+                ? `${Number(dashboardStats.averageRating).toFixed(1)} / 5`
+                : "No ratings"
+            }
+            detail={
+              dashboardStats.totalReviews > 0
+                ? `${dashboardStats.totalReviews} ${
+                    dashboardStats.totalReviews === 1 ? "review" : "reviews"
+                  }`
+                : "Awaiting first review"
+            }
           />
         </section>
 
