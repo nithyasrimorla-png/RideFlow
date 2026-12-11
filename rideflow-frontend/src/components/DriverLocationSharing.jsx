@@ -9,18 +9,22 @@ export default function DriverLocationSharing({
   driverId,
   isOnline,
   rideStatus,
+  onRideAssigned,
 }) {
   const [message, setMessage] = useState("Waiting for GPS permission...");
   const [sharing, setSharing] = useState(false);
 
   const lastSentRef = useRef(0);
   const sendingRef = useRef(false);
+  const onRideAssignedRef = useRef(onRideAssigned);
+  onRideAssignedRef.current = onRideAssigned;
+
+  const hasActiveRide =
+    Boolean(rideId) &&
+    (rideStatus === "ACCEPTED" || rideStatus === "ONGOING");
 
   useEffect(() => {
-    const activeRide =
-      rideStatus === "ACCEPTED" || rideStatus === "ONGOING";
-
-    if (!isOnline || !activeRide || !rideId || !driverId) {
+    if (!isOnline || !driverId) {
       setSharing(false);
       setMessage("Location sharing is inactive.");
       return;
@@ -56,19 +60,36 @@ export default function DriverLocationSharing({
       sendingRef.current = true;
 
       try {
-        const response = await api.post(
-          `/tracking/rides/${rideId}/drivers/${driverId}/location`,
-          {
-            latitude,
-            longitude,
-          }
-        );
+        const response = hasActiveRide
+          ? await api.post(
+              `/tracking/rides/${rideId}/drivers/${driverId}/location`,
+              {
+                latitude,
+                longitude,
+              }
+            )
+          : await api.put(`/drivers/${driverId}/location`, {
+              latitude,
+              longitude,
+            });
 
         if (!active) return;
 
         lastSentRef.current = Date.now();
         setSharing(true);
-        setMessage("Your live location is being shared.");
+        setMessage(
+          hasActiveRide
+            ? "Your live location is being shared."
+            : "Your live location is being shared for nearby ride matching."
+        );
+
+        if (
+          !hasActiveRide &&
+          response.data?.assignedRideId &&
+          typeof onRideAssignedRef.current === "function"
+        ) {
+          onRideAssignedRef.current();
+        }
       } catch (error) {
         if (!active) return;
 
@@ -124,12 +145,9 @@ export default function DriverLocationSharing({
         navigator.geolocation.clearWatch(watchId);
       }
     };
-  }, [rideId, driverId, isOnline, rideStatus]);
+  }, [rideId, driverId, isOnline, hasActiveRide]);
 
-  const activeRide =
-    rideStatus === "ACCEPTED" || rideStatus === "ONGOING";
-
-  if (!isOnline || !activeRide) {
+  if (!isOnline) {
     return null;
   }
 

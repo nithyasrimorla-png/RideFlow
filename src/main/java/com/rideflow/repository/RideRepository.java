@@ -12,6 +12,7 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 
@@ -35,8 +36,19 @@ public interface RideRepository extends JpaRepository<Ride, Long> {
             List<Ride.RideStatus> statuses
     );
 
+    @Query("SELECT DISTINCT r.driver.id FROM Ride r " +
+           "WHERE r.driver.id IN :driverIds " +
+           "AND r.status IN :statuses")
+    List<Long> findBusyDriverIds(
+            @Param("driverIds") Collection<Long> driverIds,
+            @Param("statuses") List<Ride.RideStatus> statuses
+    );
+
     @Lock(LockModeType.PESSIMISTIC_WRITE)
-    Optional<Ride> findFirstByStatusAndDriverIsNullOrderByCreatedAtAscIdAsc(
+    @Query("SELECT r FROM Ride r WHERE r.id = :rideId")
+    Optional<Ride> findByIdForUpdate(@Param("rideId") Long rideId);
+
+    List<Ride> findByStatusAndDriverIsNullOrderByCreatedAtAscIdAsc(
             Ride.RideStatus status
     );
 

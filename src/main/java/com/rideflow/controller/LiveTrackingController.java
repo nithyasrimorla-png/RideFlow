@@ -7,7 +7,9 @@ import com.rideflow.entity.User;
 import com.rideflow.repository.DriverLocationRepository;
 import com.rideflow.repository.RideRepository;
 import com.rideflow.repository.UserRepository;
+import com.rideflow.service.DriverLocationService;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -24,15 +26,32 @@ public class LiveTrackingController {
     private final DriverLocationRepository locationRepository;
     private final RideRepository rideRepository;
     private final UserRepository userRepository;
+    private final DriverLocationService driverLocationService;
+
+    @Autowired
+    public LiveTrackingController(
+            DriverLocationRepository locationRepository,
+            RideRepository rideRepository,
+            UserRepository userRepository,
+            DriverLocationService driverLocationService) {
+
+        this.locationRepository = locationRepository;
+        this.rideRepository = rideRepository;
+        this.userRepository = userRepository;
+        this.driverLocationService = driverLocationService;
+    }
 
     public LiveTrackingController(
             DriverLocationRepository locationRepository,
             RideRepository rideRepository,
             UserRepository userRepository) {
 
-        this.locationRepository = locationRepository;
-        this.rideRepository = rideRepository;
-        this.userRepository = userRepository;
+        this(
+                locationRepository,
+                rideRepository,
+                userRepository,
+                new DriverLocationService(userRepository, locationRepository)
+        );
     }
 
     private Long getAuthenticatedUserId(Jwt jwt) {
@@ -69,29 +88,12 @@ public class LiveTrackingController {
             return forbidden("You can only share your own location.");
         }
 
-        Object latitudeValue = request.get("latitude");
-        Object longitudeValue = request.get("longitude");
-
-        if (!(latitudeValue instanceof Number)
-                || !(longitudeValue instanceof Number)) {
-
+        DriverLocationService.Coordinates coords;
+        try {
+            coords = driverLocationService.parseAndValidateCoordinates(request);
+        } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest()
-                    .body(Map.of(
-                            "message",
-                            "Latitude and longitude are required"
-                    ));
-        }
-
-        double latitude = ((Number) latitudeValue).doubleValue();
-        double longitude = ((Number) longitudeValue).doubleValue();
-
-        if (!Double.isFinite(latitude)
-                || !Double.isFinite(longitude)
-                || latitude < -90 || latitude > 90
-                || longitude < -180 || longitude > 180) {
-
-            return ResponseEntity.badRequest()
-                    .body(Map.of("message", "Invalid GPS coordinates"));
+                    .body(Map.of("message", e.getMessage()));
         }
 
         User driver = userRepository.findById(driverId)
@@ -134,16 +136,22 @@ public class LiveTrackingController {
                     ));
         }
 
-        DriverLocation location = locationRepository
-                .findByDriverId(driverId)
-                .orElseGet(DriverLocation::new);
+        DriverLocation savedLocation;
+        try {
+            savedLocation = driverLocationService.upsertDriverLocation(
+                    driverId,
+                    coords.latitude(),
+                    coords.longitude()
+            );
+        } catch (IllegalStateException e) {
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(Map.of("message", e.getMessage()));
+        }
 
-        location.setDriver(driver);
-        location.setLatitude(latitude);
-        location.setLongitude(longitude);
-
-        DriverLocation savedLocation =
-                locationRepository.save(location);
+        if (savedLocation == null) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .body(Map.of("message", "Driver not found"));
+        }
 
         return ResponseEntity.ok(Map.of(
                 "message", "Driver location updated successfully",

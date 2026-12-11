@@ -22,18 +22,14 @@ public interface UserRepository extends JpaRepository<User, Long> {
             boolean available
     );
 
+    List<User> findByRoleAndAvailableOrderByIdAsc(
+            User.Role role,
+            boolean available
+    );
+
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("SELECT u FROM User u WHERE u.id = :driverId")
     Optional<User> findByIdForUpdate(
             @Param("driverId") Long driverId
-    );
-
-    @Lock(LockModeType.PESSIMISTIC_WRITE)
-    @Query("SELECT u FROM User u " +
-            "WHERE u.role = :role " +
-            "AND u.available = true " +
-            "ORDER BY u.id ASC")
-    List<User> findOnlineDriversForUpdate(
-            @Param("role") User.Role role
     );
 }

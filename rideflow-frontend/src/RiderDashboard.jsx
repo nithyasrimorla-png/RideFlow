@@ -128,6 +128,7 @@ function RiderDashboard({ user, onLogout }) {
   const [pickupLocation, setPickupLocation] = useState("");
   const [dropLocation, setDropLocation] = useState("");
   const [distanceKm, setDistanceKm] = useState("");
+  const [pickupCoordinates, setPickupCoordinates] = useState(null);
 
   const [mapResetKey, setMapResetKey] = useState(0);
 
@@ -152,6 +153,7 @@ function RiderDashboard({ user, onLogout }) {
       setPickupLocation("");
       setDropLocation("");
       setDistanceKm("");
+      setPickupCoordinates(null);
       return;
     }
 
@@ -165,6 +167,15 @@ function RiderDashboard({ user, onLogout }) {
     );
 
     setDistanceKm(String(route.distanceKm));
+
+    if (Array.isArray(route.pickup) && route.pickup.length === 2) {
+      setPickupCoordinates({
+        latitude: route.pickup[0],
+        longitude: route.pickup[1],
+      });
+    } else {
+      setPickupCoordinates(null);
+    }
   }, []);
 
   // Fetch rider's ride history.
@@ -298,14 +309,29 @@ function RiderDashboard({ user, onLogout }) {
     setSuccess("");
 
     try {
+      const bookingPayload = {
+        riderId: user.userId,
+        pickupLocation,
+        dropLocation,
+        distanceKm: Number(distanceKm),
+      };
+
+      // Include pickup coordinates when available so the backend can use
+      // proximity-based driver assignment.
+      if (
+        pickupCoordinates &&
+        typeof pickupCoordinates.latitude === "number" &&
+        typeof pickupCoordinates.longitude === "number" &&
+        isFinite(pickupCoordinates.latitude) &&
+        isFinite(pickupCoordinates.longitude)
+      ) {
+        bookingPayload.pickupLatitude = pickupCoordinates.latitude;
+        bookingPayload.pickupLongitude = pickupCoordinates.longitude;
+      }
+
       const response = await api.post(
         `${RIDE_API}/book`,
-        {
-          riderId: user.userId,
-          pickupLocation,
-          dropLocation,
-          distanceKm: Number(distanceKm),
-        }
+        bookingPayload
       );
 
       setSuccess(
@@ -317,6 +343,7 @@ function RiderDashboard({ user, onLogout }) {
       setDropLocation("");
       setDistanceKm("");
       setFare(null);
+      setPickupCoordinates(null);
 
       // Reset map markers, route, and addresses.
       setMapResetKey((previous) => previous + 1);

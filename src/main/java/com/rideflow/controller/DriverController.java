@@ -1,21 +1,26 @@
 
 package com.rideflow.controller;
 
+import com.rideflow.entity.DriverLocation;
 import com.rideflow.entity.User;
 import com.rideflow.entity.Ride;
 import com.rideflow.repository.UserRepository;
 import com.rideflow.repository.RideRepository;
 import com.rideflow.service.DriverAssignmentService;
+import com.rideflow.service.DriverLocationService;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.bind.annotation.*;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 
 @RestController
 @RequestMapping("/api/drivers")
@@ -31,15 +36,46 @@ public class DriverController {
     private final UserRepository userRepository;
     private final RideRepository rideRepository;
     private final DriverAssignmentService driverAssignmentService;
+    private final DriverLocationService driverLocationService;
+    private final TransactionTemplate transactionTemplate;
+
+    @Autowired
+    public DriverController(
+            UserRepository userRepository,
+            RideRepository rideRepository,
+            DriverAssignmentService driverAssignmentService,
+            DriverLocationService driverLocationService,
+            TransactionTemplate transactionTemplate) {
+
+        this.userRepository = userRepository;
+        this.rideRepository = rideRepository;
+        this.driverAssignmentService = driverAssignmentService;
+        this.driverLocationService = driverLocationService;
+        this.transactionTemplate = transactionTemplate;
+    }
+
+    public DriverController(
+            UserRepository userRepository,
+            RideRepository rideRepository,
+            DriverAssignmentService driverAssignmentService,
+            TransactionTemplate transactionTemplate) {
+
+        this(userRepository, rideRepository, driverAssignmentService, null, transactionTemplate);
+    }
 
     public DriverController(
             UserRepository userRepository,
             RideRepository rideRepository,
             DriverAssignmentService driverAssignmentService) {
 
-        this.userRepository = userRepository;
-        this.rideRepository = rideRepository;
-        this.driverAssignmentService = driverAssignmentService;
+        this(userRepository, rideRepository, driverAssignmentService, null, null);
+    }
+
+    private <T> T executeInTransaction(Supplier<T> action) {
+        if (transactionTemplate != null) {
+            return transactionTemplate.execute(status -> action.get());
+        }
+        return action.get();
     }
 
     private Long getAuthenticatedUserId(Jwt jwt) {
@@ -51,7 +87,7 @@ public class DriverController {
     }
 
     private String getAuthenticatedRole(Jwt jwt) {
-        return jwt.getClaimAsString("role");
+        return jwt != null ? jwt.getClaimAsString("role") : null;
     }
 
     private boolean isDriver(Jwt jwt) {
@@ -63,9 +99,10 @@ public class DriverController {
                 .body(Map.of("message", message));
     }
 
+    private record AvailabilityUpdateResult(ResponseEntity<?> errorResponse, User driver) {}
+
     // Update driver availability and automatically assign pending rides.
     @PutMapping("/{driverId}/availability")
-    @Transactional
     public ResponseEntity<?> updateAvailability(
             @PathVariable Long driverId,
             @RequestBody Map<String, Boolean> request,
@@ -79,16 +116,6 @@ public class DriverController {
             return forbidden("You can only update your own availability.");
         }
 
-        User driver = userRepository.findByIdForUpdate(driverId)
-                .orElse(null);
-
-        if (driver == null
-                || driver.getRole() != User.Role.DRIVER) {
-
-            return ResponseEntity.status(HttpStatus.NOT_FOUND)
-                    .body(Map.of("message", "Driver not found"));
-        }
-
         Boolean available = request.get("available");
 
         if (available == null) {
@@ -96,34 +123,69 @@ public class DriverController {
                     .body(Map.of("message", "Availability status is required"));
         }
 
-        boolean busy = rideRepository.existsByDriverIdAndStatusIn(
-                driverId,
-                ACTIVE_STATUSES
-        );
+        // Commit the availability change in TX1 and release the driver row lock
+        // before dispatching pending rides in TX2, eliminating lock-order inversion.
+        AvailabilityUpdateResult updateResult = executeInTransaction(() -> {
+            User lockedDriver = userRepository.findByIdForUpdate(driverId)
+                    .orElse(null);
 
-        if (!available && busy) {
-            return ResponseEntity.status(HttpStatus.CONFLICT)
-                    .body(Map.of(
-                            "message",
-                            "Complete or cancel your active ride before going offline.",
-                            "workStatus",
-                            "BUSY"
-                    ));
+            if (lockedDriver == null
+                    || lockedDriver.getRole() != User.Role.DRIVER) {
+                return new AvailabilityUpdateResult(
+                        ResponseEntity.status(HttpStatus.NOT_FOUND)
+                                .body(Map.of("message", "Driver not found")),
+                        null
+                );
+            }
+
+            boolean busy = rideRepository.existsByDriverIdAndStatusIn(
+                    driverId,
+                    ACTIVE_STATUSES
+            );
+
+            if (!available && busy) {
+                return new AvailabilityUpdateResult(
+                        ResponseEntity.status(HttpStatus.CONFLICT)
+                                .body(Map.of(
+                                        "message",
+                                        "Complete or cancel your active ride before going offline.",
+                                        "workStatus",
+                                        "BUSY"
+                                )),
+                        null
+                );
+            }
+
+            lockedDriver.setAvailable(available);
+            User savedDriver = userRepository.save(lockedDriver);
+            return new AvailabilityUpdateResult(null, savedDriver);
+        });
+
+        if (updateResult.errorResponse() != null) {
+            return updateResult.errorResponse();
         }
 
-        driver.setAvailable(available);
-        userRepository.save(driver);
+        User driver = updateResult.driver();
 
         // Assign the oldest pending ride when the driver comes online.
         Ride assignedRide = available
                 ? driverAssignmentService.assignOldestPendingRide(driverId)
                 : null;
 
-        String workStatus = !available
-                ? "OFFLINE"
-                : assignedRide != null || busy
-                        ? "BUSY"
-                        : "AVAILABLE";
+        // Determine the triggering driver's actual work status.
+        // With proximity-aware dispatch, assignedRide may have been given to a
+        // *different* (nearer) driver. Re-check the ride table so we report the
+        // triggering driver's real state rather than inferring it from assignedRide.
+        User currentDriver = userRepository.findById(driverId).orElse(driver);
+        boolean isCurrentlyAvailable = currentDriver.isAvailable();
+        String workStatus;
+        if (!isCurrentlyAvailable) {
+            workStatus = "OFFLINE";
+        } else {
+            boolean nowBusy = rideRepository.existsByDriverIdAndStatusIn(
+                    driverId, ACTIVE_STATUSES);
+            workStatus = nowBusy ? "BUSY" : "AVAILABLE";
+        }
 
         String message = assignedRide != null
                 ? "Driver is online and a pending ride has been assigned"
@@ -133,9 +195,9 @@ public class DriverController {
             return ResponseEntity.ok(
                     Map.of(
                             "message", message,
-                            "driverId", driver.getId(),
-                            "available", driver.isAvailable(),
-                            "status", "ONLINE",
+                            "driverId", currentDriver.getId(),
+                            "available", isCurrentlyAvailable,
+                            "status", isCurrentlyAvailable ? "ONLINE" : "OFFLINE",
                             "workStatus", workStatus,
                             "assignedRideId", assignedRide.getId(),
                             "assignedRideStatus",
@@ -147,12 +209,92 @@ public class DriverController {
         return ResponseEntity.ok(
                 Map.of(
                         "message", message,
-                        "driverId", driver.getId(),
-                        "available", driver.isAvailable(),
-                        "status", driver.isAvailable() ? "ONLINE" : "OFFLINE",
+                        "driverId", currentDriver.getId(),
+                        "available", isCurrentlyAvailable,
+                        "status", isCurrentlyAvailable ? "ONLINE" : "OFFLINE",
                         "workStatus", workStatus
                 )
         );
+    }
+
+    // Update authenticated online driver's GPS location (including when idle without an active ride).
+    @RequestMapping(
+            value = "/{driverId}/location",
+            method = {RequestMethod.PUT, RequestMethod.POST}
+    )
+    public ResponseEntity<?> updateDriverLocation(
+            @PathVariable Long driverId,
+            @RequestBody Map<String, Object> request,
+            @AuthenticationPrincipal Jwt jwt) {
+
+        if (!isDriver(jwt)) {
+            return forbidden("Only drivers can share their location.");
+        }
+
+        if (!driverId.equals(getAuthenticatedUserId(jwt))) {
+            return forbidden("You can only share your own location.");
+        }
+
+        if (driverLocationService == null) {
+            throw new IllegalStateException("DriverLocationService is not configured");
+        }
+
+        DriverLocationService.Coordinates coords;
+        try {
+            coords = driverLocationService.parseAndValidateCoordinates(request);
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest()
+                    .body(Map.of("message", e.getMessage()));
+        }
+
+        User driver = userRepository.findById(driverId).orElse(null);
+
+        if (driver == null || driver.getRole() != User.Role.DRIVER) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .body(Map.of("message", "Driver not found"));
+        }
+
+        if (!driver.isAvailable()) {
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(Map.of("message", "Go online to share your location"));
+        }
+
+        DriverLocation savedLocation;
+        try {
+            savedLocation = driverLocationService.upsertDriverLocation(
+                    driverId,
+                    coords.latitude(),
+                    coords.longitude()
+            );
+        } catch (IllegalStateException e) {
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(Map.of("message", e.getMessage()));
+        }
+
+        if (savedLocation == null) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .body(Map.of("message", "Driver not found"));
+        }
+
+        // If the driver is idle online, fresh GPS may unlock waiting coordinate-based rides.
+        Ride assignedRide = null;
+        if (!rideRepository.existsByDriverIdAndStatusIn(driverId, ACTIVE_STATUSES)) {
+            assignedRide = driverAssignmentService.assignOldestPendingRide(driverId);
+        }
+
+        Map<String, Object> response = new HashMap<>();
+        response.put("message", "Driver location updated successfully");
+        response.put("driverId", driverId);
+        response.put("latitude", savedLocation.getLatitude());
+        response.put("longitude", savedLocation.getLongitude());
+        response.put("updatedAt", savedLocation.getUpdatedAt().toString());
+
+        if (assignedRide != null) {
+            response.put("assignedRideId", assignedRide.getId());
+            response.put("assignedRideStatus", assignedRide.getStatus().toString());
+        }
+
+        return ResponseEntity.ok(response);
     }
 
     // Get authenticated driver's availability.

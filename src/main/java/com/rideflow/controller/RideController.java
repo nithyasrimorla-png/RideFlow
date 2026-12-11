@@ -8,16 +8,19 @@ import com.rideflow.repository.UserRepository;
 import com.rideflow.service.DriverAssignmentService;
 import com.rideflow.service.FareService;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 
 @RestController
 @RequestMapping("/api/rides")
@@ -34,6 +37,22 @@ public class RideController {
     private final UserRepository userRepository;
     private final FareService fareService;
     private final DriverAssignmentService driverAssignmentService;
+    private final TransactionTemplate transactionTemplate;
+
+    @Autowired
+    public RideController(
+            RideRepository rideRepository,
+            UserRepository userRepository,
+            FareService fareService,
+            DriverAssignmentService driverAssignmentService,
+            TransactionTemplate transactionTemplate) {
+
+        this.rideRepository = rideRepository;
+        this.userRepository = userRepository;
+        this.fareService = fareService;
+        this.driverAssignmentService = driverAssignmentService;
+        this.transactionTemplate = transactionTemplate;
+    }
 
     public RideController(
             RideRepository rideRepository,
@@ -41,10 +60,14 @@ public class RideController {
             FareService fareService,
             DriverAssignmentService driverAssignmentService) {
 
-        this.rideRepository = rideRepository;
-        this.userRepository = userRepository;
-        this.fareService = fareService;
-        this.driverAssignmentService = driverAssignmentService;
+        this(rideRepository, userRepository, fareService, driverAssignmentService, null);
+    }
+
+    private <T> T executeInTransaction(Supplier<T> action) {
+        if (transactionTemplate != null) {
+            return transactionTemplate.execute(status -> action.get());
+        }
+        return action.get();
     }
 
 
@@ -63,7 +86,6 @@ public class RideController {
 
 
     @PostMapping("/book")
-    @Transactional
     public ResponseEntity<?> bookRide(
             @AuthenticationPrincipal Jwt jwt,
             @RequestBody Map<String, Object> request) {
@@ -150,11 +172,40 @@ public class RideController {
                     ((Number) fareDetails.get("totalFare"))
                             .doubleValue();
 
+            Double pickupLatitude = null;
+            Double pickupLongitude = null;
+
+            if (request.get("pickupLatitude") != null || request.get("pickupLongitude") != null) {
+                if (request.get("pickupLatitude") == null || request.get("pickupLongitude") == null) {
+                    return ResponseEntity.badRequest()
+                            .body(Map.of("message", "Both pickup latitude and longitude must be provided"));
+                }
+
+                try {
+                    double lat = Double.parseDouble(request.get("pickupLatitude").toString());
+                    double lon = Double.parseDouble(request.get("pickupLongitude").toString());
+
+                    if (!Double.isFinite(lat) || lat < -90.0 || lat > 90.0
+                            || !Double.isFinite(lon) || lon < -180.0 || lon > 180.0) {
+                        return ResponseEntity.badRequest()
+                                .body(Map.of("message", "Pickup latitude must be between -90 and 90, and longitude between -180 and 180"));
+                    }
+
+                    pickupLatitude = lat;
+                    pickupLongitude = lon;
+                } catch (NumberFormatException e) {
+                    return ResponseEntity.badRequest()
+                            .body(Map.of("message", "Pickup coordinates must be valid numbers"));
+                }
+            }
+
             Ride ride = new Ride();
             ride.setRider(rider);
             ride.setPickupLocation(pickupLocation);
             ride.setDropLocation(dropLocation);
             ride.setFare(calculatedFare);
+            ride.setPickupLatitude(pickupLatitude);
+            ride.setPickupLongitude(pickupLongitude);
 
             Ride savedRide = rideRepository.save(ride);
 
@@ -184,6 +235,10 @@ public class RideController {
 
             response.put("pickupLocation", savedRide.getPickupLocation());
             response.put("dropLocation", savedRide.getDropLocation());
+            if (savedRide.getPickupLatitude() != null) {
+                response.put("pickupLatitude", savedRide.getPickupLatitude());
+                response.put("pickupLongitude", savedRide.getPickupLongitude());
+            }
             response.put("distanceKm", distanceKm);
             response.put("fare", savedRide.getFare());
             response.put("fareBreakdown", fareDetails);
@@ -350,6 +405,24 @@ public class RideController {
                     ));
         }
 
+        // Lock order: rides(rideId) -> users(driverId), matching DriverAssignmentService.
+        Ride ride = rideRepository.findByIdForUpdate(rideId)
+                .orElse(null);
+
+        if (ride == null) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .body(Map.of("message", "Ride not found"));
+        }
+
+        if (ride.getStatus() != Ride.RideStatus.REQUESTED
+                || ride.getDriver() != null) {
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(Map.of(
+                            "message",
+                            "Ride is no longer available or your availability changed"
+                    ));
+        }
+
         User driver = userRepository.findByIdForUpdate(
                 authenticatedUserId
         ).orElse(null);
@@ -385,14 +458,6 @@ public class RideController {
                     ));
         }
 
-        Ride ride = rideRepository.findById(rideId)
-                .orElse(null);
-
-        if (ride == null) {
-            return ResponseEntity.status(HttpStatus.NOT_FOUND)
-                    .body(Map.of("message", "Ride not found"));
-        }
-
         int updatedRows = rideRepository.assignDriverIfAvailable(
                 rideId,
                 driver,
@@ -418,8 +483,9 @@ public class RideController {
         ));
     }
 
+    private record StatusUpdateResult(ResponseEntity<?> errorResponse, Ride updatedRide, User driver) {}
+
     @PutMapping("/{rideId}/status/{driverId}")
-    @Transactional
     public ResponseEntity<?> updateRideStatus(
             @AuthenticationPrincipal Jwt jwt,
             @PathVariable Long rideId,
@@ -439,34 +505,6 @@ public class RideController {
                     ));
         }
 
-        Ride ride = rideRepository.findById(rideId)
-                .orElse(null);
-
-        if (ride == null) {
-            return ResponseEntity.status(HttpStatus.NOT_FOUND)
-                    .body(Map.of("message", "Ride not found"));
-        }
-
-        User driver = userRepository.findById(authenticatedUserId)
-                .orElse(null);
-
-        if (driver == null
-                || driver.getRole() != User.Role.DRIVER) {
-
-            return ResponseEntity.status(HttpStatus.NOT_FOUND)
-                    .body(Map.of("message", "Driver not found"));
-        }
-
-        if (ride.getDriver() == null
-                || !ride.getDriver().getId().equals(authenticatedUserId)) {
-
-            return ResponseEntity.status(HttpStatus.FORBIDDEN)
-                    .body(Map.of(
-                            "message",
-                            "You are not authorized to update this ride"
-                    ));
-        }
-
         String newStatus = request.get("status");
 
         if (newStatus == null || newStatus.isBlank()) {
@@ -474,28 +512,77 @@ public class RideController {
                     .body(Map.of("message", "Status is required"));
         }
 
-        Ride.RideStatus currentStatus = ride.getStatus();
+        // Commit the status update in TX1 and release the ride lock before
+        // dispatching a pending ride in TX2.
+        StatusUpdateResult updateResult = executeInTransaction(() -> {
+            Ride ride = rideRepository.findByIdForUpdate(rideId)
+                    .orElse(null);
 
-        if ("ONGOING".equalsIgnoreCase(newStatus)
-                && currentStatus == Ride.RideStatus.ACCEPTED) {
+            if (ride == null) {
+                return new StatusUpdateResult(
+                        ResponseEntity.status(HttpStatus.NOT_FOUND)
+                                .body(Map.of("message", "Ride not found")),
+                        null,
+                        null
+                );
+            }
 
-            ride.setStatus(Ride.RideStatus.ONGOING);
+            User driver = userRepository.findById(authenticatedUserId)
+                    .orElse(null);
 
-        } else if ("COMPLETED".equalsIgnoreCase(newStatus)
-                && currentStatus == Ride.RideStatus.ONGOING) {
+            if (driver == null
+                    || driver.getRole() != User.Role.DRIVER) {
+                return new StatusUpdateResult(
+                        ResponseEntity.status(HttpStatus.NOT_FOUND)
+                                .body(Map.of("message", "Driver not found")),
+                        null,
+                        null
+                );
+            }
 
-            ride.setStatus(Ride.RideStatus.COMPLETED);
+            if (ride.getDriver() == null
+                    || !ride.getDriver().getId().equals(authenticatedUserId)) {
+                return new StatusUpdateResult(
+                        ResponseEntity.status(HttpStatus.FORBIDDEN)
+                                .body(Map.of(
+                                        "message",
+                                        "You are not authorized to update this ride"
+                                )),
+                        null,
+                        null
+                );
+            }
 
-        } else {
-            return ResponseEntity.badRequest()
-                    .body(Map.of(
-                            "message",
-                            "Invalid ride status transition"
-                    ));
+            Ride.RideStatus currentStatus = ride.getStatus();
+
+            if ("ONGOING".equalsIgnoreCase(newStatus)
+                    && currentStatus == Ride.RideStatus.ACCEPTED) {
+                ride.setStatus(Ride.RideStatus.ONGOING);
+            } else if ("COMPLETED".equalsIgnoreCase(newStatus)
+                    && currentStatus == Ride.RideStatus.ONGOING) {
+                ride.setStatus(Ride.RideStatus.COMPLETED);
+            } else {
+                return new StatusUpdateResult(
+                        ResponseEntity.badRequest()
+                                .body(Map.of(
+                                        "message",
+                                        "Invalid ride status transition"
+                                )),
+                        null,
+                        null
+                );
+            }
+
+            Ride savedRide = rideRepository.save(ride);
+            return new StatusUpdateResult(null, savedRide, driver);
+        });
+
+        if (updateResult.errorResponse() != null) {
+            return updateResult.errorResponse();
         }
 
-        Ride updatedRide = rideRepository.save(ride);
-
+        Ride updatedRide = updateResult.updatedRide();
+        User driver = updateResult.driver();
 
         Ride nextRide = null;
 
@@ -504,13 +591,16 @@ public class RideController {
                     .assignOldestPendingRide(authenticatedUserId);
         }
 
+        User latestDriver = userRepository.findById(authenticatedUserId)
+                .orElse(driver);
+
         boolean stillBusy =
                 rideRepository.existsByDriverIdAndStatusIn(
                         authenticatedUserId,
                         ACTIVE_STATUSES
                 );
 
-        String workStatus = !driver.isAvailable()
+        String workStatus = !latestDriver.isAvailable()
                 ? "OFFLINE"
                 : stillBusy ? "BUSY" : "AVAILABLE";
 
@@ -533,9 +623,9 @@ public class RideController {
         return ResponseEntity.ok(response);
     }
 
+    private record CancelRideResult(ResponseEntity<?> errorResponse, Ride cancelledRide, Long freedDriverId) {}
 
     @PutMapping("/{rideId}/cancel/{userId}")
-    @Transactional
     public ResponseEntity<?> cancelRide(
             @AuthenticationPrincipal Jwt jwt,
             @PathVariable Long rideId,
@@ -561,62 +651,86 @@ public class RideController {
                     .body(Map.of("message", "Invalid user role"));
         }
 
-        Ride ride = rideRepository.findById(rideId)
-                .orElse(null);
+        // Commit the cancellation in TX1 and release the ride lock before
+        // dispatching a pending ride in TX2.
+        CancelRideResult cancelResult = executeInTransaction(() -> {
+            Ride ride = rideRepository.findByIdForUpdate(rideId)
+                    .orElse(null);
 
-        if (ride == null) {
-            return ResponseEntity.status(HttpStatus.NOT_FOUND)
-                    .body(Map.of("message", "Ride not found"));
+            if (ride == null) {
+                return new CancelRideResult(
+                        ResponseEntity.status(HttpStatus.NOT_FOUND)
+                                .body(Map.of("message", "Ride not found")),
+                        null,
+                        null
+                );
+            }
+
+            User user = userRepository.findById(authenticatedUserId)
+                    .orElse(null);
+
+            if (user == null) {
+                return new CancelRideResult(
+                        ResponseEntity.status(HttpStatus.NOT_FOUND)
+                                .body(Map.of("message", "User not found")),
+                        null,
+                        null
+                );
+            }
+
+            boolean isRider =
+                    user.getRole() == User.Role.RIDER
+                    && ride.getRider().getId().equals(authenticatedUserId);
+
+            boolean isDriver =
+                    user.getRole() == User.Role.DRIVER
+                    && ride.getDriver() != null
+                    && ride.getDriver().getId().equals(authenticatedUserId);
+
+            if (!isRider && !isDriver) {
+                return new CancelRideResult(
+                        ResponseEntity.status(HttpStatus.FORBIDDEN)
+                                .body(Map.of(
+                                        "message",
+                                        "Not authorized to cancel this ride"
+                                )),
+                        null,
+                        null
+                );
+            }
+
+            if (ride.getStatus() != Ride.RideStatus.REQUESTED
+                    && ride.getStatus() != Ride.RideStatus.ACCEPTED) {
+                return new CancelRideResult(
+                        ResponseEntity.badRequest()
+                                .body(Map.of(
+                                        "message",
+                                        "This ride cannot be cancelled"
+                                )),
+                        null,
+                        null
+                );
+            }
+
+            Long freedDriverId = null;
+
+            if (ride.getStatus() == Ride.RideStatus.ACCEPTED
+                    && ride.getDriver() != null) {
+                freedDriverId = ride.getDriver().getId();
+            }
+
+            ride.setStatus(Ride.RideStatus.CANCELLED);
+
+            Ride savedRide = rideRepository.save(ride);
+            return new CancelRideResult(null, savedRide, freedDriverId);
+        });
+
+        if (cancelResult.errorResponse() != null) {
+            return cancelResult.errorResponse();
         }
 
-        User user = userRepository.findById(authenticatedUserId)
-                .orElse(null);
-
-        if (user == null) {
-            return ResponseEntity.status(HttpStatus.NOT_FOUND)
-                    .body(Map.of("message", "User not found"));
-        }
-
-        boolean isRider =
-                user.getRole() == User.Role.RIDER
-                && ride.getRider().getId().equals(authenticatedUserId);
-
-        boolean isDriver =
-                user.getRole() == User.Role.DRIVER
-                && ride.getDriver() != null
-                && ride.getDriver().getId().equals(authenticatedUserId);
-
-        if (!isRider && !isDriver) {
-            return ResponseEntity.status(HttpStatus.FORBIDDEN)
-                    .body(Map.of(
-                            "message",
-                            "Not authorized to cancel this ride"
-                    ));
-        }
-
-        if (ride.getStatus() != Ride.RideStatus.REQUESTED
-                && ride.getStatus() != Ride.RideStatus.ACCEPTED) {
-
-            return ResponseEntity.badRequest()
-                    .body(Map.of(
-                            "message",
-                            "This ride cannot be cancelled"
-                    ));
-        }
-
-
-        Long freedDriverId = null;
-
-        if (ride.getStatus() == Ride.RideStatus.ACCEPTED
-                && ride.getDriver() != null) {
-
-            freedDriverId = ride.getDriver().getId();
-        }
-
-        ride.setStatus(Ride.RideStatus.CANCELLED);
-
-        Ride cancelledRide = rideRepository.save(ride);
-
+        Ride cancelledRide = cancelResult.cancelledRide();
+        Long freedDriverId = cancelResult.freedDriverId();
 
         Ride nextRide = null;
 
@@ -645,17 +759,23 @@ public class RideController {
 
     private Map<String, Object> convertRideToResponse(Ride ride) {
 
-        return Map.of(
-                "rideId", ride.getId(),
-                "riderName", ride.getRider().getName(),
-                "driverName", ride.getDriver() != null
-                        ? ride.getDriver().getName()
-                        : "Not assigned",
-                "pickupLocation", ride.getPickupLocation(),
-                "dropLocation", ride.getDropLocation(),
-                "fare", ride.getFare(),
-                "status", ride.getStatus().toString(),
-                "createdAt", ride.getCreatedAt().toString()
-        );
+        Map<String, Object> response = new HashMap<>();
+        response.put("rideId", ride.getId());
+        response.put("riderName", ride.getRider().getName());
+        response.put("driverName", ride.getDriver() != null
+                ? ride.getDriver().getName()
+                : "Not assigned");
+        response.put("pickupLocation", ride.getPickupLocation());
+        response.put("dropLocation", ride.getDropLocation());
+        response.put("fare", ride.getFare());
+        response.put("status", ride.getStatus().toString());
+        response.put("createdAt", ride.getCreatedAt().toString());
+
+        if (ride.getPickupLatitude() != null) {
+            response.put("pickupLatitude", ride.getPickupLatitude());
+            response.put("pickupLongitude", ride.getPickupLongitude());
+        }
+
+        return response;
     }
 }

@@ -716,12 +716,13 @@ export default function DriverDashboard({ user, onLogout }) {
           />
         </section>
 
-        {trackingRide && (
+        {isOnline && (
           <DriverLocationSharing
-            rideId={trackingRide.rideId ?? trackingRide.id}
+            rideId={trackingRide ? (trackingRide.rideId ?? trackingRide.id) : null}
             driverId={driverId}
             isOnline={isOnline}
-            rideStatus={trackingRide.status}
+            rideStatus={trackingRide?.status ?? null}
+            onRideAssigned={() => fetchDashboardData({ silent: true })}
           />
         )}
 
