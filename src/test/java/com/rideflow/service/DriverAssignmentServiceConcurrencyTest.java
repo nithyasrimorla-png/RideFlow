@@ -230,6 +230,18 @@ class DriverAssignmentServiceConcurrencyTest {
                                     .map(DriverAssignmentServiceConcurrencyTest::copyRide)
                                     .toList();
                         }
+                        case "findEligiblePendingRides" -> {
+                            Ride.RideStatus status = (Ride.RideStatus) args[0];
+                            LocalDateTime eligibleBefore = (LocalDateTime) args[1];
+                            yield rides.values().stream()
+                                    .filter(r -> r.getStatus() == status
+                                            && r.getDriver() == null
+                                            && r.isEligibleForDispatch(eligibleBefore))
+                                    .sorted(Comparator.comparing(Ride::getCreatedAt)
+                                            .thenComparingLong(Ride::getId))
+                                    .map(DriverAssignmentServiceConcurrencyTest::copyRide)
+                                    .toList();
+                        }
                         case "existsByDriverIdAndStatusIn" -> {
                             Long driverId = (Long) args[0];
                             @SuppressWarnings("unchecked")
@@ -266,10 +278,12 @@ class DriverAssignmentServiceConcurrencyTest {
                             Long driverId = (Long) args[2];
                             Ride.RideStatus requestedStatus = (Ride.RideStatus) args[3];
                             Ride.RideStatus acceptedStatus = (Ride.RideStatus) args[4];
+                            LocalDateTime now = (LocalDateTime) args[5];
                             Ride r = rides.get(rideId);
                             User u = users.get(driverId);
                             if (r != null && u != null && u.isAvailable()
-                                    && r.getStatus() == requestedStatus && r.getDriver() == null) {
+                                    && r.getStatus() == requestedStatus && r.getDriver() == null
+                                    && r.isEligibleForDispatch(now)) {
                                 r.setDriver(copyUser(driver));
                                 r.setStatus(acceptedStatus);
                                 yield 1;
@@ -385,7 +399,7 @@ class DriverAssignmentServiceConcurrencyTest {
         when(rideRepo.existsByDriverIdAndStatusIn(eq(5L), anyList())).thenReturn(false);
         when(rideRepo.assignDriverIfAvailable(
                 eq(55L), eq(driver), eq(5L),
-                eq(Ride.RideStatus.REQUESTED), eq(Ride.RideStatus.ACCEPTED)))
+                eq(Ride.RideStatus.REQUESTED), eq(Ride.RideStatus.ACCEPTED), any(LocalDateTime.class)))
                 .thenReturn(1);
 
         RideController controller = new RideController(
@@ -398,7 +412,8 @@ class DriverAssignmentServiceConcurrencyTest {
         inOrder.verify(rideRepo).findByIdForUpdate(55L);
         inOrder.verify(userRepo).findByIdForUpdate(5L);
         inOrder.verify(rideRepo).assignDriverIfAvailable(
-                55L, driver, 5L, Ride.RideStatus.REQUESTED, Ride.RideStatus.ACCEPTED);
+                eq(55L), eq(driver), eq(5L),
+                eq(Ride.RideStatus.REQUESTED), eq(Ride.RideStatus.ACCEPTED), any(LocalDateTime.class));
     }
 
     // -------------------------------------------------------------------------

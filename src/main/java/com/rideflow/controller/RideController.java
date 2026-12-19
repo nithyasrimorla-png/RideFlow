@@ -17,6 +17,8 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.bind.annotation.*;
 
+import java.time.LocalDateTime;
+import java.time.format.DateTimeParseException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -199,6 +201,81 @@ public class RideController {
                 }
             }
 
+            String bookingTypeRaw = request.get("bookingType") != null
+                    ? request.get("bookingType").toString().trim().toUpperCase()
+                    : null;
+
+            if (bookingTypeRaw != null
+                    && !"NOW".equals(bookingTypeRaw)
+                    && !"SCHEDULED".equals(bookingTypeRaw)) {
+                return ResponseEntity.badRequest()
+                        .body(Map.of("message", "Invalid booking type. Use NOW or SCHEDULED"));
+            }
+
+            Object scheduledFlagRaw = request.get("scheduled");
+            Boolean scheduledFlag = null;
+            if (scheduledFlagRaw != null) {
+                if (scheduledFlagRaw instanceof Boolean b) {
+                    scheduledFlag = b;
+                } else {
+                    String s = scheduledFlagRaw.toString().trim();
+                    if ("true".equalsIgnoreCase(s)) {
+                        scheduledFlag = Boolean.TRUE;
+                    } else if ("false".equalsIgnoreCase(s)) {
+                        scheduledFlag = Boolean.FALSE;
+                    } else {
+                        return ResponseEntity.badRequest()
+                                .body(Map.of("message", "Invalid scheduled flag"));
+                    }
+                }
+            }
+
+            if ("NOW".equals(bookingTypeRaw) && Boolean.TRUE.equals(scheduledFlag)) {
+                return ResponseEntity.badRequest()
+                        .body(Map.of("message", "Conflicting booking type and scheduled flag"));
+            }
+
+            if ("SCHEDULED".equals(bookingTypeRaw) && Boolean.FALSE.equals(scheduledFlag)) {
+                return ResponseEntity.badRequest()
+                        .body(Map.of("message", "Conflicting booking type and scheduled flag"));
+            }
+
+            boolean isScheduled =
+                    "SCHEDULED".equals(bookingTypeRaw) || Boolean.TRUE.equals(scheduledFlag);
+
+            Object scheduledTimeRaw = request.get("scheduledTime");
+            String scheduledTimeText = scheduledTimeRaw != null
+                    ? scheduledTimeRaw.toString().trim()
+                    : null;
+            if (scheduledTimeText != null && scheduledTimeText.isEmpty()) {
+                scheduledTimeText = null;
+            }
+
+            if (!isScheduled && scheduledTimeText != null) {
+                return ResponseEntity.badRequest()
+                        .body(Map.of("message", "Scheduled pickup time is only allowed for scheduled rides"));
+            }
+
+            LocalDateTime scheduledTime = null;
+            if (isScheduled) {
+                if (scheduledTimeText == null) {
+                    return ResponseEntity.badRequest()
+                            .body(Map.of("message", "Scheduled pickup date and time are required"));
+                }
+
+                try {
+                    scheduledTime = LocalDateTime.parse(scheduledTimeText);
+                } catch (DateTimeParseException e) {
+                    return ResponseEntity.badRequest()
+                            .body(Map.of("message", "Invalid scheduled pickup date and time format"));
+                }
+
+                if (!scheduledTime.isAfter(LocalDateTime.now())) {
+                    return ResponseEntity.badRequest()
+                            .body(Map.of("message", "Scheduled pickup time must be in the future"));
+                }
+            }
+
             Ride ride = new Ride();
             ride.setRider(rider);
             ride.setPickupLocation(pickupLocation);
@@ -206,18 +283,30 @@ public class RideController {
             ride.setFare(calculatedFare);
             ride.setPickupLatitude(pickupLatitude);
             ride.setPickupLongitude(pickupLongitude);
+            ride.setScheduled(isScheduled);
+            ride.setScheduledTime(scheduledTime);
 
             Ride savedRide = rideRepository.save(ride);
 
-
-            User assignedDriver =
-                    driverAssignmentService.assignDriver(savedRide);
+            // Scheduled rides must wait until their scheduled pickup time before assignment.
+            User assignedDriver = savedRide.isScheduled()
+                    ? null
+                    : driverAssignmentService.assignDriver(savedRide);
 
             Map<String, Object> response = new HashMap<>();
 
-            response.put("message", "Ride booked successfully");
+            response.put(
+                    "message",
+                    savedRide.isScheduled()
+                            ? "Ride scheduled successfully"
+                            : "Ride booked successfully"
+            );
             response.put("rideId", savedRide.getId());
             response.put("riderName", rider.getName());
+            response.put("scheduled", savedRide.isScheduled());
+            if (savedRide.getScheduledTime() != null) {
+                response.put("scheduledTime", savedRide.getScheduledTime().toString());
+            }
 
             response.put(
                     "driverName",
@@ -228,9 +317,11 @@ public class RideController {
 
             response.put(
                     "assignmentMessage",
-                    assignedDriver != null
-                            ? "Driver assigned successfully"
-                            : "No online driver available. Waiting for a driver."
+                    savedRide.isScheduled()
+                            ? "Driver will be assigned at your scheduled pickup time."
+                            : assignedDriver != null
+                                    ? "Driver assigned successfully"
+                                    : "No online driver available. Waiting for a driver."
             );
 
             response.put("pickupLocation", savedRide.getPickupLocation());
@@ -375,13 +466,55 @@ public class RideController {
         }
 
         List<Map<String, Object>> availableRides =
-                rideRepository.findByStatus(Ride.RideStatus.REQUESTED)
+                rideRepository.findEligiblePendingRides(
+                                Ride.RideStatus.REQUESTED,
+                                LocalDateTime.now()
+                        )
                         .stream()
-                        .filter(ride -> ride.getDriver() == null)
                         .<Map<String, Object>>map(this::convertRideToResponse)
                         .toList();
 
         return ResponseEntity.ok(availableRides);
+    }
+
+    @GetMapping("/scheduled/{driverId}")
+    public ResponseEntity<?> getScheduledRides(
+            @AuthenticationPrincipal Jwt jwt,
+            @PathVariable Long driverId) {
+
+        Long authenticatedUserId = getAuthenticatedUserId(jwt);
+
+        if (!"DRIVER".equals(getAuthenticatedRole(jwt))
+                || authenticatedUserId == null
+                || !authenticatedUserId.equals(driverId)) {
+
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                    .body(Map.of(
+                            "message",
+                            "Only drivers can access upcoming scheduled rides"
+                    ));
+        }
+
+        User driver = userRepository.findById(authenticatedUserId)
+                .orElse(null);
+
+        if (driver == null
+                || driver.getRole() != User.Role.DRIVER) {
+
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .body(Map.of("message", "Driver not found"));
+        }
+
+        List<Map<String, Object>> scheduledRides =
+                rideRepository.findUpcomingScheduledRides(
+                                Ride.RideStatus.REQUESTED,
+                                LocalDateTime.now()
+                        )
+                        .stream()
+                        .<Map<String, Object>>map(this::convertRideToResponse)
+                        .toList();
+
+        return ResponseEntity.ok(scheduledRides);
     }
 
 
@@ -420,6 +553,15 @@ public class RideController {
                     .body(Map.of(
                             "message",
                             "Ride is no longer available or your availability changed"
+                    ));
+        }
+
+        LocalDateTime now = LocalDateTime.now();
+        if (!ride.isEligibleForDispatch(now)) {
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(Map.of(
+                            "message",
+                            "Scheduled rides cannot be accepted before their scheduled pickup time"
                     ));
         }
 
@@ -463,7 +605,8 @@ public class RideController {
                 driver,
                 authenticatedUserId,
                 Ride.RideStatus.REQUESTED,
-                Ride.RideStatus.ACCEPTED
+                Ride.RideStatus.ACCEPTED,
+                now
         );
 
         if (updatedRows == 0) {
@@ -770,6 +913,11 @@ public class RideController {
         response.put("fare", ride.getFare());
         response.put("status", ride.getStatus().toString());
         response.put("createdAt", ride.getCreatedAt().toString());
+        response.put("scheduled", ride.isScheduled());
+
+        if (ride.getScheduledTime() != null) {
+            response.put("scheduledTime", ride.getScheduledTime().toString());
+        }
 
         if (ride.getPickupLatitude() != null) {
             response.put("pickupLatitude", ride.getPickupLatitude());

@@ -21,6 +21,7 @@ import {
   LoaderCircle,
   Power,
   Star,
+  CalendarDays,
 } from "lucide-react";
 
 const RIDE_API = "/rides";
@@ -91,14 +92,23 @@ function RideCard({ ride, type, loading, onAccept, onUpdateStatus }) {
   const status = ride.status || "REQUESTED";
   const riderName =
     ride.riderName || ride.rider?.name || "RideFlow Rider";
+  const isScheduled = Boolean(ride.scheduled);
 
   return (
     <article className="driver-ride-card">
       <div className="driver-ride-top">
         <div>
-          <span className={`driver-status status-${status.toLowerCase()}`}>
-            {status.replaceAll("_", " ")}
-          </span>
+          <div className="driver-status-group">
+            <span className={`driver-status status-${status.toLowerCase()}`}>
+              {status.replaceAll("_", " ")}
+            </span>
+            {isScheduled && (
+              <span className="driver-scheduled-badge">
+                <CalendarDays size={13} />
+                Scheduled
+              </span>
+            )}
+          </div>
           <p className="driver-ride-date">{formatDate(ride.createdAt)}</p>
         </div>
 
@@ -107,6 +117,15 @@ function RideCard({ ride, type, loading, onAccept, onUpdateStatus }) {
           <strong>{formatCurrency(fare)}</strong>
         </div>
       </div>
+
+      {isScheduled && ride.scheduledTime && (
+        <div className="driver-scheduled-time-banner">
+          <Clock3 size={14} />
+          <span>
+            Scheduled pickup: <strong>{formatDate(ride.scheduledTime)}</strong>
+          </span>
+        </div>
+      )}
 
       <div className="driver-route">
         <div className="driver-route-point">
@@ -138,6 +157,13 @@ function RideCard({ ride, type, loading, onAccept, onUpdateStatus }) {
             <strong>{riderName}</strong>
           </div>
         </div>
+
+        {type === "scheduled" && (
+          <span className="driver-scheduled-lock-note">
+            <Clock3 size={15} />
+            Opens at scheduled pickup time
+          </span>
+        )}
 
         {type === "available" && (
           <button
@@ -250,6 +276,13 @@ function ActiveRidePanel({ ride }) {
             <small>FARE</small>
             <strong>{formatCurrency(fare)}</strong>
           </div>
+
+          {ride.scheduled && ride.scheduledTime && (
+            <div>
+              <small>SCHEDULED PICKUP</small>
+              <strong>{formatDate(ride.scheduledTime)}</strong>
+            </div>
+          )}
         </div>
       </div>
 
@@ -291,6 +324,7 @@ function ActiveRidePanel({ ride }) {
 
 export default function DriverDashboard({ user, onLogout }) {
   const [availableRides, setAvailableRides] = useState([]);
+  const [scheduledRides, setScheduledRides] = useState([]);
   const [myRides, setMyRides] = useState([]);
 
   const [dashboardStats, setDashboardStats] = useState({
@@ -337,11 +371,13 @@ export default function DriverDashboard({ user, onLogout }) {
       try {
         const [
           availableResponse,
+          scheduledResponse,
           myRidesResponse,
           dashboardResponse,
           ratingSummaryResponse,
         ] = await Promise.all([
           api.get(`${RIDE_API}/available/${driverId}`),
+          api.get(`${RIDE_API}/scheduled/${driverId}`),
           api.get(`${RIDE_API}/driver/${driverId}`),
           api.get(`${DRIVER_API}/${driverId}/dashboard`),
           api
@@ -350,6 +386,7 @@ export default function DriverDashboard({ user, onLogout }) {
         ]);
 
         setAvailableRides(extractRides(availableResponse.data));
+        setScheduledRides(extractRides(scheduledResponse.data));
         setMyRides(extractRides(myRidesResponse.data));
 
         const stats = dashboardResponse.data || {};
@@ -531,14 +568,17 @@ export default function DriverDashboard({ user, onLogout }) {
       ? workStatus === "AVAILABLE"
         ? availableRides
         : []
-      : activeTab === "accepted"
-        ? acceptedRides
-        : activeTab === "ongoing"
-          ? ongoingRides
-          : completedRides;
+      : activeTab === "scheduled"
+        ? scheduledRides
+        : activeTab === "accepted"
+          ? acceptedRides
+          : activeTab === "ongoing"
+            ? ongoingRides
+            : completedRides;
 
   const tabTitle = {
     available: "Available ride requests",
+    scheduled: "Upcoming scheduled rides",
     accepted: "Accepted rides",
     ongoing: "Ongoing rides",
     completed: "Completed rides",
@@ -753,6 +793,14 @@ export default function DriverDashboard({ user, onLogout }) {
             </button>
 
             <button
+              className={activeTab === "scheduled" ? "active" : ""}
+              onClick={() => setActiveTab("scheduled")}
+            >
+              Scheduled
+              <span>{scheduledRides.length}</span>
+            </button>
+
+            <button
               className={activeTab === "accepted" ? "active" : ""}
               onClick={() => setActiveTab("accepted")}
             >
@@ -834,6 +882,8 @@ export default function DriverDashboard({ user, onLogout }) {
               <div className="driver-empty-icon">
                 {activeTab === "available" ? (
                   <Navigation size={27} />
+                ) : activeTab === "scheduled" ? (
+                  <CalendarDays size={27} />
                 ) : (
                   <MapPin size={27} />
                 )}
@@ -842,13 +892,17 @@ export default function DriverDashboard({ user, onLogout }) {
               <h3>
                 {activeTab === "available"
                   ? "No ride requests available"
-                  : `No ${activeTab} rides yet`}
+                  : activeTab === "scheduled"
+                    ? "No upcoming scheduled rides"
+                    : `No ${activeTab} rides yet`}
               </h3>
 
               <p>
                 {activeTab === "available"
                   ? "New ride requests will appear here when available."
-                  : "Your rides will appear here as you accept and complete them."}
+                  : activeTab === "scheduled"
+                    ? "Scheduled rides booked for future pickup times will appear here."
+                    : "Your rides will appear here as you accept and complete them."}
               </p>
 
               <button

@@ -35,6 +35,12 @@ public class Ride {
     @Enumerated(EnumType.STRING)
     private RideStatus status = RideStatus.REQUESTED;
 
+    @Column(name = "scheduled")
+    private Boolean scheduled = Boolean.FALSE;
+
+    @Column(name = "scheduled_time")
+    private LocalDateTime scheduledTime;
+
     private LocalDateTime createdAt = LocalDateTime.now();
 
     public Ride() {
@@ -110,6 +116,30 @@ public class Ride {
 
     public LocalDateTime getCreatedAt() {
         return createdAt;
+    }
+
+    public boolean isScheduled() {
+        return Boolean.TRUE.equals(scheduled);
+    }
+
+    public void setScheduled(boolean scheduled) {
+        this.scheduled = scheduled;
+    }
+
+    public LocalDateTime getScheduledTime() {
+        return scheduledTime;
+    }
+
+    public void setScheduledTime(LocalDateTime scheduledTime) {
+        this.scheduledTime = scheduledTime;
+    }
+
+    @Transient
+    public boolean isEligibleForDispatch(LocalDateTime now) {
+        if (!isScheduled()) {
+            return true;
+        }
+        return scheduledTime != null && !scheduledTime.isAfter(now);
     }
 
     public enum RideStatus {

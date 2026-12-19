@@ -34,6 +34,19 @@ const RIDE_STEPS = [
   "COMPLETED",
 ];
 
+function getLocalDateInputValue(date = new Date()) {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+function getLocalTimeInputValue(date = new Date()) {
+  const hours = String(date.getHours()).padStart(2, "0");
+  const minutes = String(date.getMinutes()).padStart(2, "0");
+  return `${hours}:${minutes}`;
+}
+
 function formatDate(date) {
   if (!date) return "Date unavailable";
 
@@ -129,6 +142,9 @@ function RiderDashboard({ user, onLogout }) {
   const [dropLocation, setDropLocation] = useState("");
   const [distanceKm, setDistanceKm] = useState("");
   const [pickupCoordinates, setPickupCoordinates] = useState(null);
+  const [bookingType, setBookingType] = useState("NOW");
+  const [scheduledDate, setScheduledDate] = useState("");
+  const [scheduledTime, setScheduledTime] = useState("");
 
   const [mapResetKey, setMapResetKey] = useState(0);
 
@@ -240,6 +256,27 @@ function RiderDashboard({ user, onLogout }) {
     };
   }, [fetchRides]);
 
+  const validateScheduledSelection = useCallback(() => {
+    if (bookingType !== "SCHEDULED") {
+      return null;
+    }
+
+    if (!scheduledDate || !scheduledTime) {
+      return "Please select both a pickup date and time for your scheduled ride.";
+    }
+
+    const parsed = new Date(`${scheduledDate}T${scheduledTime}`);
+    if (Number.isNaN(parsed.getTime())) {
+      return "Please enter a valid scheduled pickup date and time.";
+    }
+
+    if (parsed.getTime() <= Date.now()) {
+      return "Scheduled pickup date and time must be in the future.";
+    }
+
+    return null;
+  }, [bookingType, scheduledDate, scheduledTime]);
+
   // Calculate fare using the map's driving distance.
   const handleFareEstimate = async (event) => {
     event.preventDefault();
@@ -266,6 +303,12 @@ function RiderDashboard({ user, onLogout }) {
 
     if (pickupLocation === dropLocation) {
       setError("Pickup and destination cannot be the same.");
+      return;
+    }
+
+    const scheduleError = validateScheduledSelection();
+    if (scheduleError) {
+      setError(scheduleError);
       return;
     }
 
@@ -304,6 +347,12 @@ function RiderDashboard({ user, onLogout }) {
       return;
     }
 
+    const scheduleError = validateScheduledSelection();
+    if (scheduleError) {
+      setError(scheduleError);
+      return;
+    }
+
     setBooking(true);
     setError("");
     setSuccess("");
@@ -314,7 +363,13 @@ function RiderDashboard({ user, onLogout }) {
         pickupLocation,
         dropLocation,
         distanceKm: Number(distanceKm),
+        bookingType,
+        scheduled: bookingType === "SCHEDULED",
       };
+
+      if (bookingType === "SCHEDULED") {
+        bookingPayload.scheduledTime = `${scheduledDate}T${scheduledTime}`;
+      }
 
       // Include pickup coordinates when available so the backend can use
       // proximity-based driver assignment.
@@ -344,6 +399,9 @@ function RiderDashboard({ user, onLogout }) {
       setDistanceKm("");
       setFare(null);
       setPickupCoordinates(null);
+      setBookingType("NOW");
+      setScheduledDate("");
+      setScheduledTime("");
 
       // Reset map markers, route, and addresses.
       setMapResetKey((previous) => previous + 1);
@@ -424,6 +482,104 @@ function RiderDashboard({ user, onLogout }) {
   const activeRides = rides.filter(
     (ride) => ["ACCEPTED", "ONGOING"].includes(ride.status)
   ).length;
+
+  const scheduledRidesList = rides.filter((ride) => Boolean(ride.scheduled));
+  const immediateRidesList = rides.filter((ride) => !ride.scheduled);
+
+  const todayLocalDate = getLocalDateInputValue();
+  const minLocalTime =
+    scheduledDate === todayLocalDate ? getLocalTimeInputValue() : undefined;
+
+  const renderRideItem = (ride) => {
+    const canCancel = ["REQUESTED", "ACCEPTED"].includes(ride.status);
+    const isCanceling = cancelingRideId === ride.rideId;
+
+    return (
+      <article className="ride-history-item" key={ride.rideId}>
+        <div className="ride-history-top">
+          <div className="ride-id-group">
+            <span className="ride-id">Ride #{ride.rideId}</span>
+            {ride.scheduled && (
+              <span className="ride-scheduled-badge">
+                <CalendarDays size={13} />
+                Scheduled
+              </span>
+            )}
+          </div>
+
+          <span
+            className={`ride-status ride-status-${ride.status?.toLowerCase()}`}
+          >
+            {ride.status}
+          </span>
+        </div>
+
+        {ride.scheduled && ride.scheduledTime && (
+          <div className="ride-scheduled-time-banner">
+            <Clock3 size={14} />
+            <span>
+              Scheduled pickup: <strong>{formatDate(ride.scheduledTime)}</strong>
+            </span>
+          </div>
+        )}
+
+        <div className="ride-route">
+          <div className="ride-route-line">
+            <span className="route-dot pickup-dot" />
+            <span>{ride.pickupLocation}</span>
+          </div>
+
+          <div className="ride-route-line">
+            <span className="route-dot drop-dot" />
+            <span>{ride.dropLocation}</span>
+          </div>
+        </div>
+
+        <div className="ride-history-bottom">
+          <span>Booked {formatDate(ride.createdAt)}</span>
+
+          <strong>{formatCurrency(ride.fare)}</strong>
+        </div>
+
+        <div className="ride-driver-name">
+          <UserRound size={15} />
+
+          <span>Driver: {ride.driverName || "Not assigned"}</span>
+        </div>
+
+        <RideProgress status={ride.status} />
+
+        {/* Rating and feedback for completed rides */}
+        {ride.status === "COMPLETED" && (
+          <RideReviewSection
+            rideId={ride.rideId}
+            driverName={ride.driverName}
+          />
+        )}
+
+        {canCancel && (
+          <button
+            type="button"
+            className="ride-cancel-button"
+            onClick={() => handleCancelRide(ride)}
+            disabled={cancelingRideId !== null}
+          >
+            {isCanceling ? (
+              <>
+                <LoaderCircle size={16} className="ride-spin" />
+                Cancelling...
+              </>
+            ) : (
+              <>
+                <XCircle size={16} />
+                Cancel ride
+              </>
+            )}
+          </button>
+        )}
+      </article>
+    );
+  };
 
   const handleManualRefresh = () => {
     fetchRides();
@@ -565,6 +721,87 @@ function RiderDashboard({ user, onLogout }) {
               resetKey={mapResetKey}
             />
 
+            <div className="booking-type-section">
+              <span className="booking-type-label">Booking type</span>
+              <div
+                className="booking-type-selector"
+                role="radiogroup"
+                aria-label="Booking type"
+              >
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={bookingType === "NOW"}
+                  className={`booking-type-option ${
+                    bookingType === "NOW" ? "active" : ""
+                  }`}
+                  onClick={() => {
+                    setBookingType("NOW");
+                    setError("");
+                  }}
+                >
+                  <Navigation size={16} />
+                  <div>
+                    <strong>Ride Now</strong>
+                    <span>Immediate pickup</span>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={bookingType === "SCHEDULED"}
+                  className={`booking-type-option ${
+                    bookingType === "SCHEDULED" ? "active" : ""
+                  }`}
+                  onClick={() => {
+                    setBookingType("SCHEDULED");
+                    setError("");
+                  }}
+                >
+                  <CalendarDays size={16} />
+                  <div>
+                    <strong>Schedule Ride</strong>
+                    <span>Choose date & time</span>
+                  </div>
+                </button>
+              </div>
+
+              {bookingType === "SCHEDULED" && (
+                <div className="schedule-datetime-grid">
+                  <div className="schedule-input-group">
+                    <label htmlFor="scheduledDate">Pickup date</label>
+                    <input
+                      id="scheduledDate"
+                      type="date"
+                      min={todayLocalDate}
+                      value={scheduledDate}
+                      onChange={(event) => {
+                        setScheduledDate(event.target.value);
+                        setError("");
+                      }}
+                      required
+                    />
+                  </div>
+
+                  <div className="schedule-input-group">
+                    <label htmlFor="scheduledTime">Pickup time</label>
+                    <input
+                      id="scheduledTime"
+                      type="time"
+                      min={minLocalTime}
+                      value={scheduledTime}
+                      onChange={(event) => {
+                        setScheduledTime(event.target.value);
+                        setError("");
+                      }}
+                      required
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+
             <div className="rider-selected-route">
               <div className="rider-selected-location">
                 <MapPin size={17} />
@@ -662,8 +899,12 @@ function RiderDashboard({ user, onLogout }) {
                   disabled={booking}
                 >
                   {booking
-                    ? "Booking your ride..."
-                    : "Confirm and book ride"}
+                    ? bookingType === "SCHEDULED"
+                      ? "Scheduling your ride..."
+                      : "Booking your ride..."
+                    : bookingType === "SCHEDULED"
+                      ? "Confirm and schedule ride"
+                      : "Confirm and book ride"}
 
                   {!booking && <ArrowRight size={18} />}
                 </button>
@@ -719,97 +960,40 @@ function RiderDashboard({ user, onLogout }) {
                 <p>Your booked rides will appear here.</p>
               </div>
             ) : (
-              <div className="ride-list">
-                {rides.map((ride) => {
-                  const canCancel = [
-                    "REQUESTED",
-                    "ACCEPTED",
-                  ].includes(ride.status);
+              <div className="ride-sections">
+                <div className="ride-section-block">
+                  <div className="ride-section-header">
+                    <h3>Scheduled rides</h3>
+                    <span>{scheduledRidesList.length}</span>
+                  </div>
 
-                  const isCanceling =
-                    cancelingRideId === ride.rideId;
+                  {scheduledRidesList.length === 0 ? (
+                    <p className="ride-section-empty">
+                      No scheduled rides yet.
+                    </p>
+                  ) : (
+                    <div className="ride-list">
+                      {scheduledRidesList.map(renderRideItem)}
+                    </div>
+                  )}
+                </div>
 
-                  return (
-                    <article
-                      className="ride-history-item"
-                      key={ride.rideId}
-                    >
-                      <div className="ride-history-top">
-                        <span className="ride-id">
-                          Ride #{ride.rideId}
-                        </span>
+                <div className="ride-section-block">
+                  <div className="ride-section-header">
+                    <h3>Immediate rides</h3>
+                    <span>{immediateRidesList.length}</span>
+                  </div>
 
-                        <span
-                          className={`ride-status ride-status-${ride.status?.toLowerCase()}`}
-                        >
-                          {ride.status}
-                        </span>
-                      </div>
-
-                      <div className="ride-route">
-                        <div className="ride-route-line">
-                          <span className="route-dot pickup-dot" />
-                          <span>{ride.pickupLocation}</span>
-                        </div>
-
-                        <div className="ride-route-line">
-                          <span className="route-dot drop-dot" />
-                          <span>{ride.dropLocation}</span>
-                        </div>
-                      </div>
-
-                      <div className="ride-history-bottom">
-                        <span>{formatDate(ride.createdAt)}</span>
-
-                        <strong>
-                          {formatCurrency(ride.fare)}
-                        </strong>
-                      </div>
-
-                      <div className="ride-driver-name">
-                        <UserRound size={15} />
-
-                        <span>
-                          Driver: {ride.driverName || "Not assigned"}
-                        </span>
-                      </div>
-
-                      <RideProgress status={ride.status} />
-
-                      {/* Rating and feedback for completed rides */}
-                      {ride.status === "COMPLETED" && (
-                        <RideReviewSection
-                          rideId={ride.rideId}
-                          driverName={ride.driverName}
-                        />
-                      )}
-
-                      {canCancel && (
-                        <button
-                          type="button"
-                          className="ride-cancel-button"
-                          onClick={() => handleCancelRide(ride)}
-                          disabled={cancelingRideId !== null}
-                        >
-                          {isCanceling ? (
-                            <>
-                              <LoaderCircle
-                                size={16}
-                                className="ride-spin"
-                              />
-                              Cancelling...
-                            </>
-                          ) : (
-                            <>
-                              <XCircle size={16} />
-                              Cancel ride
-                            </>
-                          )}
-                        </button>
-                      )}
-                    </article>
-                  );
-                })}
+                  {immediateRidesList.length === 0 ? (
+                    <p className="ride-section-empty">
+                      No immediate rides yet.
+                    </p>
+                  ) : (
+                    <div className="ride-list">
+                      {immediateRidesList.map(renderRideItem)}
+                    </div>
+                  )}
+                </div>
               </div>
             )}
           </section>

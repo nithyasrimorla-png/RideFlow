@@ -9,6 +9,7 @@ import com.rideflow.repository.RideRepository;
 import com.rideflow.repository.UserRepository;
 
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -277,7 +278,8 @@ public class DriverAssignmentService {
 
             if (lockedRide == null
                     || lockedRide.getStatus() != Ride.RideStatus.REQUESTED
-                    || lockedRide.getDriver() != null) {
+                    || lockedRide.getDriver() != null
+                    || !lockedRide.isEligibleForDispatch(LocalDateTime.now())) {
                 return AttemptResult.rideUnavailable(lockedRide);
             }
 
@@ -331,27 +333,7 @@ public class DriverAssignmentService {
                 && ride.getDriver() == null;
     }
 
-    /**
-     * Immediately attempts to assign the best eligible driver to a newly booked ride.
-     *
-     * <p>Each candidate attempt executes in its own short transaction acquiring only two
-     * single-row locks in global order {@code rides(rideId) -> users(driverId)}, avoiding
-     * bulk table/range locks and lock-order inversions.
-     *
-     * @param ride the persisted (or transient) {@link Ride} to assign.
-     * @return the assigned {@link User} driver if assigned (or already concurrently assigned),
-     *         otherwise {@code null}.
-     */
-    public User assignDriver(Ride ride) {
-        if (ride == null) {
-            return null;
-        }
-
-        if (ride.getId() == null) {
-            final Ride toSave = ride;
-            ride = executeInTransaction(() -> rideRepository.save(toSave));
-        }
-
+    private User assignSingleRideFromCandidates(Ride ride, boolean returnConcurrentlyAssigned) {
         CoordState coordState = classifyPickupCoords(
                 ride.getPickupLatitude(),
                 ride.getPickupLongitude()
@@ -382,13 +364,15 @@ public class DriverAssignmentService {
             }
 
             if (result.outcome() == AttemptOutcome.RIDE_UNAVAILABLE) {
-                Ride current = result.ride();
-                if (current != null
-                        && current.getDriver() != null
-                        && current.getStatus() == Ride.RideStatus.ACCEPTED) {
-                    ride.setDriver(current.getDriver());
-                    ride.setStatus(current.getStatus());
-                    return current.getDriver();
+                if (returnConcurrentlyAssigned) {
+                    Ride current = result.ride();
+                    if (current != null
+                            && current.getDriver() != null
+                            && current.getStatus() == Ride.RideStatus.ACCEPTED) {
+                        ride.setDriver(current.getDriver());
+                        ride.setStatus(current.getStatus());
+                        return current.getDriver();
+                    }
                 }
                 return null;
             }
@@ -398,16 +382,77 @@ public class DriverAssignmentService {
             }
         }
 
-        Ride latest = rideRepository.findById(ride.getId()).orElse(null);
-        if (latest != null
-                && latest.getDriver() != null
-                && latest.getStatus() == Ride.RideStatus.ACCEPTED) {
-            ride.setDriver(latest.getDriver());
-            ride.setStatus(latest.getStatus());
-            return latest.getDriver();
+        if (returnConcurrentlyAssigned) {
+            Ride latest = rideRepository.findById(ride.getId()).orElse(null);
+            if (latest != null
+                    && latest.getDriver() != null
+                    && latest.getStatus() == Ride.RideStatus.ACCEPTED) {
+                ride.setDriver(latest.getDriver());
+                ride.setStatus(latest.getStatus());
+                return latest.getDriver();
+            }
         }
 
         return null;
+    }
+
+    /**
+     * Immediately attempts to assign the best eligible driver to a newly booked ride.
+     * Future scheduled rides are never assigned here.
+     *
+     * <p>Each candidate attempt executes in its own short transaction acquiring only two
+     * single-row locks in global order {@code rides(rideId) -> users(driverId)}, avoiding
+     * bulk table/range locks and lock-order inversions.
+     *
+     * @param ride the persisted (or transient) {@link Ride} to assign.
+     * @return the assigned {@link User} driver if assigned (or already concurrently assigned),
+     *         otherwise {@code null}.
+     */
+    public User assignDriver(Ride ride) {
+        if (ride == null) {
+            return null;
+        }
+
+        if (!ride.isEligibleForDispatch(LocalDateTime.now())) {
+            return null;
+        }
+
+        if (ride.getId() == null) {
+            final Ride toSave = ride;
+            ride = executeInTransaction(() -> rideRepository.save(toSave));
+        }
+
+        return assignSingleRideFromCandidates(ride, true);
+    }
+
+    /**
+     * Periodically dispatches scheduled rides whose scheduled pickup time has become eligible,
+     * reusing nearest-driver Haversine selection and {@code rides(id) -> users(id)} locking.
+     *
+     * @return list of scheduled rides assigned in this pass.
+     */
+    @Scheduled(fixedDelayString = "${rideflow.scheduling.dispatch-interval-ms:15000}")
+    public List<Ride> dispatchDueScheduledRides() {
+        List<Ride> dueRides = rideRepository.findDueScheduledRides(
+                Ride.RideStatus.REQUESTED,
+                LocalDateTime.now()
+        );
+
+        if (dueRides.isEmpty()) {
+            return List.of();
+        }
+
+        List<Ride> assigned = new ArrayList<>();
+        for (Ride dueRide : dueRides) {
+            if (!dueRide.isEligibleForDispatch(LocalDateTime.now())) {
+                continue;
+            }
+            User driver = assignSingleRideFromCandidates(dueRide, false);
+            if (driver != null) {
+                assigned.add(dueRide);
+            }
+        }
+        return assigned;
     }
 
     /**
@@ -446,8 +491,9 @@ public class DriverAssignmentService {
         }
 
         List<Ride> pendingRides =
-                rideRepository.findByStatusAndDriverIsNullOrderByCreatedAtAscIdAsc(
-                        Ride.RideStatus.REQUESTED
+                rideRepository.findEligiblePendingRides(
+                        Ride.RideStatus.REQUESTED,
+                        LocalDateTime.now()
                 );
 
         if (pendingRides.isEmpty()) {

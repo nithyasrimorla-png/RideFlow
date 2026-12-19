@@ -121,7 +121,7 @@ class DriverLocationReportingTest {
         AtomicLong rideIdSeq = new AtomicLong(500);
         when(rideRepo.existsByDriverIdAndStatusIn(anyLong(), anyList())).thenReturn(false);
         when(rideRepo.findBusyDriverIds(anyCollection(), anyList())).thenReturn(List.of());
-        when(rideRepo.findByStatusAndDriverIsNullOrderByCreatedAtAscIdAsc(Ride.RideStatus.REQUESTED))
+        when(rideRepo.findEligiblePendingRides(eq(Ride.RideStatus.REQUESTED), any(LocalDateTime.class)))
                 .thenReturn(List.of());
         when(rideRepo.findByIdForUpdate(anyLong())).thenAnswer(inv ->
                 Optional.ofNullable(storedRides.get((Long) inv.getArgument(0))));
