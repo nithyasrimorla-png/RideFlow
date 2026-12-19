@@ -22,6 +22,7 @@ import api from "./api/axiosInstance";
 import RideLocationPicker from "./components/RideLocationPicker";
 import RiderLiveTracking from "./components/RiderLiveTracking";
 import RideReviewSection from "./components/RideReviewSection";
+import NotificationCenter from "./components/NotificationCenter";
 
 const RIDE_API = "/rides";
 const FARE_API = "/fares";
@@ -153,11 +154,14 @@ function RiderDashboard({ user, onLogout }) {
   const [booking, setBooking] = useState(false);
 
   const [cancelingRideId, setCancelingRideId] = useState(null);
+  const [highlightedRideId, setHighlightedRideId] = useState(null);
+  const [notificationSignal, setNotificationSignal] = useState(0);
 
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
 
   const isFetchingRef = useRef(false);
+  const highlightTimerRef = useRef(null);
 
   // Receive readable addresses and route details from the map.
   const handleRouteChange = useCallback((route) => {
@@ -224,6 +228,7 @@ function RiderDashboard({ user, onLogout }) {
           : [];
 
         setRides(fetchedRides);
+        setNotificationSignal((prev) => prev + 1);
         setError("");
       } catch (err) {
         setError(
@@ -253,8 +258,39 @@ function RiderDashboard({ user, onLogout }) {
 
     return () => {
       window.clearInterval(intervalId);
+      if (highlightTimerRef.current) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
     };
   }, [fetchRides]);
+
+  const handleNotificationClick = useCallback(
+    async (notification) => {
+      await fetchRides({ silent: true });
+
+      if (!notification?.rideId) {
+        return;
+      }
+
+      setHighlightedRideId(notification.rideId);
+      if (highlightTimerRef.current) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+      highlightTimerRef.current = window.setTimeout(() => {
+        setHighlightedRideId(null);
+      }, 2500);
+
+      window.setTimeout(() => {
+        const element = document.getElementById(
+          `rider-ride-${notification.rideId}`
+        );
+        if (element) {
+          element.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+      }, 80);
+    },
+    [fetchRides]
+  );
 
   const validateScheduledSelection = useCallback(() => {
     if (bookingType !== "SCHEDULED") {
@@ -495,7 +531,13 @@ function RiderDashboard({ user, onLogout }) {
     const isCanceling = cancelingRideId === ride.rideId;
 
     return (
-      <article className="ride-history-item" key={ride.rideId}>
+      <article
+        id={`rider-ride-${ride.rideId}`}
+        className={`ride-history-item ${
+          highlightedRideId === ride.rideId ? "ride-card-highlighted" : ""
+        }`}
+        key={ride.rideId}
+      >
         <div className="ride-history-top">
           <div className="ride-id-group">
             <span className="ride-id">Ride #{ride.rideId}</span>
@@ -599,6 +641,12 @@ function RiderDashboard({ user, onLogout }) {
         </a>
 
         <div className="rider-topbar-right">
+          <NotificationCenter
+            user={user}
+            refreshSignal={notificationSignal}
+            onNotificationClick={handleNotificationClick}
+          />
+
           <div className="rider-profile">
             <div className="rider-avatar">
               {user?.name?.charAt(0)?.toUpperCase() || "R"}

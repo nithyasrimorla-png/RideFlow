@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import api from "./api/axiosInstance";
 
 import DriverLocationSharing from "./components/DriverLocationSharing";
+import NotificationCenter from "./components/NotificationCenter";
 
 import {
   CarFront,
@@ -84,7 +85,14 @@ function StatCard({ icon: Icon, label, value, detail }) {
   );
 }
 
-function RideCard({ ride, type, loading, onAccept, onUpdateStatus }) {
+function RideCard({
+  ride,
+  type,
+  loading,
+  onAccept,
+  onUpdateStatus,
+  isHighlighted = false,
+}) {
   const rideId = ride.rideId ?? ride.id;
   const pickup = ride.pickupLocation || "Pickup location unavailable";
   const drop = ride.dropLocation || "Drop location unavailable";
@@ -95,7 +103,12 @@ function RideCard({ ride, type, loading, onAccept, onUpdateStatus }) {
   const isScheduled = Boolean(ride.scheduled);
 
   return (
-    <article className="driver-ride-card">
+    <article
+      id={rideId ? `driver-ride-${rideId}` : undefined}
+      className={`driver-ride-card ${
+        isHighlighted ? "ride-card-highlighted" : ""
+      }`}
+    >
       <div className="driver-ride-top">
         <div>
           <div className="driver-status-group">
@@ -344,8 +357,11 @@ export default function DriverDashboard({ user, onLogout }) {
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
   const [activeTab, setActiveTab] = useState("available");
+  const [highlightedRideId, setHighlightedRideId] = useState(null);
+  const [notificationSignal, setNotificationSignal] = useState(0);
 
   const isFetchingRef = useRef(false);
+  const highlightTimerRef = useRef(null);
   const driverId = user?.userId;
 
   const fetchDashboardData = useCallback(
@@ -385,9 +401,14 @@ export default function DriverDashboard({ user, onLogout }) {
             .catch(() => ({ data: { averageRating: 0, totalReviews: 0 } })),
         ]);
 
-        setAvailableRides(extractRides(availableResponse.data));
-        setScheduledRides(extractRides(scheduledResponse.data));
-        setMyRides(extractRides(myRidesResponse.data));
+        const fetchedAvailable = extractRides(availableResponse.data);
+        const fetchedScheduled = extractRides(scheduledResponse.data);
+        const fetchedMyRides = extractRides(myRidesResponse.data);
+
+        setAvailableRides(fetchedAvailable);
+        setScheduledRides(fetchedScheduled);
+        setMyRides(fetchedMyRides);
+        setNotificationSignal((prev) => prev + 1);
 
         const stats = dashboardResponse.data || {};
         const ratingSummary = ratingSummaryResponse.data || {};
@@ -420,8 +441,14 @@ export default function DriverDashboard({ user, onLogout }) {
         );
 
         setError("");
+        return {
+          available: fetchedAvailable,
+          scheduled: fetchedScheduled,
+          myRides: fetchedMyRides,
+        };
       } catch (requestError) {
         setError(getErrorMessage(requestError));
+        return null;
       } finally {
         isFetchingRef.current = false;
 
@@ -441,8 +468,66 @@ export default function DriverDashboard({ user, onLogout }) {
       fetchDashboardData({ silent: true });
     }, REFRESH_INTERVAL);
 
-    return () => window.clearInterval(intervalId);
+    return () => {
+      window.clearInterval(intervalId);
+      if (highlightTimerRef.current) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+    };
   }, [fetchDashboardData]);
+
+  const handleNotificationClick = useCallback(
+    async (notification) => {
+      const latest = await fetchDashboardData({ silent: true });
+      const targetRideId = notification?.rideId;
+      if (!targetRideId) return;
+
+      const latestAvailable = latest?.available || availableRides;
+      const latestScheduled = latest?.scheduled || scheduledRides;
+      const latestMyRides = latest?.myRides || myRides;
+
+      const matchMyRide = latestMyRides.find(
+        (r) => (r.rideId ?? r.id) === targetRideId
+      );
+      if (matchMyRide) {
+        if (matchMyRide.status === "ONGOING") {
+          setActiveTab("ongoing");
+        } else if (matchMyRide.status === "ACCEPTED") {
+          setActiveTab("accepted");
+        } else if (matchMyRide.status === "COMPLETED") {
+          setActiveTab("completed");
+        }
+      } else if (
+        latestAvailable.some((r) => (r.rideId ?? r.id) === targetRideId)
+      ) {
+        setActiveTab("available");
+      } else if (
+        latestScheduled.some((r) => (r.rideId ?? r.id) === targetRideId)
+      ) {
+        setActiveTab("scheduled");
+      } else if (notification.type === "SCHEDULED_RIDE_ELIGIBLE") {
+        setActiveTab("available");
+      }
+
+      setHighlightedRideId(targetRideId);
+      if (highlightTimerRef.current) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+      highlightTimerRef.current = window.setTimeout(() => {
+        setHighlightedRideId(null);
+      }, 2500);
+
+      window.setTimeout(() => {
+        const element =
+          document.getElementById(`driver-ride-${targetRideId}`) ||
+          document.querySelector(".driver-workspace");
+        if (element) {
+          element.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+      }, 80);
+    },
+    [fetchDashboardData, availableRides, scheduledRides, myRides]
+  );
 
   const handleAvailabilityToggle = async () => {
     if (!driverId || availabilityLoading || actionLoading) return;
@@ -597,6 +682,12 @@ export default function DriverDashboard({ user, onLogout }) {
         </a>
 
         <div className="driver-header-right">
+          <NotificationCenter
+            user={user}
+            refreshSignal={notificationSignal}
+            onNotificationClick={handleNotificationClick}
+          />
+
           <div className="driver-profile">
             <div className="driver-profile-avatar">
               {(user?.name || "D").charAt(0).toUpperCase()}
@@ -915,16 +1006,20 @@ export default function DriverDashboard({ user, onLogout }) {
             </div>
           ) : (
             <div className="driver-rides-list">
-              {displayedRides.map((ride) => (
-                <RideCard
-                  key={ride.rideId ?? ride.id}
-                  ride={ride}
-                  type={activeTab}
-                  loading={actionLoading}
-                  onAccept={handleAcceptRide}
-                  onUpdateStatus={handleUpdateStatus}
-                />
-              ))}
+              {displayedRides.map((ride) => {
+                const rideId = ride.rideId ?? ride.id;
+                return (
+                  <RideCard
+                    key={rideId}
+                    ride={ride}
+                    type={activeTab}
+                    loading={actionLoading}
+                    onAccept={handleAcceptRide}
+                    onUpdateStatus={handleUpdateStatus}
+                    isHighlighted={highlightedRideId === rideId}
+                  />
+                );
+              })}
             </div>
           )}
         </section>

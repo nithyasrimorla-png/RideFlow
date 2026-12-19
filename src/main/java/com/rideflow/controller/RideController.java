@@ -7,13 +7,13 @@ import com.rideflow.repository.RideRepository;
 import com.rideflow.repository.UserRepository;
 import com.rideflow.service.DriverAssignmentService;
 import com.rideflow.service.FareService;
+import com.rideflow.service.NotificationService;
 
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
-import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.bind.annotation.*;
 
@@ -40,6 +40,7 @@ public class RideController {
     private final FareService fareService;
     private final DriverAssignmentService driverAssignmentService;
     private final TransactionTemplate transactionTemplate;
+    private final NotificationService notificationService;
 
     @Autowired
     public RideController(
@@ -47,13 +48,25 @@ public class RideController {
             UserRepository userRepository,
             FareService fareService,
             DriverAssignmentService driverAssignmentService,
-            TransactionTemplate transactionTemplate) {
+            TransactionTemplate transactionTemplate,
+            NotificationService notificationService) {
 
         this.rideRepository = rideRepository;
         this.userRepository = userRepository;
         this.fareService = fareService;
         this.driverAssignmentService = driverAssignmentService;
         this.transactionTemplate = transactionTemplate;
+        this.notificationService = notificationService;
+    }
+
+    public RideController(
+            RideRepository rideRepository,
+            UserRepository userRepository,
+            FareService fareService,
+            DriverAssignmentService driverAssignmentService,
+            TransactionTemplate transactionTemplate) {
+
+        this(rideRepository, userRepository, fareService, driverAssignmentService, transactionTemplate, null);
     }
 
     public RideController(
@@ -62,7 +75,7 @@ public class RideController {
             FareService fareService,
             DriverAssignmentService driverAssignmentService) {
 
-        this(rideRepository, userRepository, fareService, driverAssignmentService, null);
+        this(rideRepository, userRepository, fareService, driverAssignmentService, null, null);
     }
 
     private <T> T executeInTransaction(Supplier<T> action) {
@@ -287,6 +300,10 @@ public class RideController {
             ride.setScheduledTime(scheduledTime);
 
             Ride savedRide = rideRepository.save(ride);
+
+            if (notificationService != null) {
+                notificationService.notifyRideBooked(savedRide);
+            }
 
             // Scheduled rides must wait until their scheduled pickup time before assignment.
             User assignedDriver = savedRide.isScheduled()
@@ -518,8 +535,9 @@ public class RideController {
     }
 
 
+    private record AcceptRideResult(ResponseEntity<?> errorResponse, Ride ride, User driver) {}
+
     @PutMapping("/{rideId}/accept/{driverId}")
-    @Transactional
     public ResponseEntity<?> acceptRide(
             @AuthenticationPrincipal Jwt jwt,
             @PathVariable Long rideId,
@@ -539,82 +557,128 @@ public class RideController {
         }
 
         // Lock order: rides(rideId) -> users(driverId), matching DriverAssignmentService.
-        Ride ride = rideRepository.findByIdForUpdate(rideId)
-                .orElse(null);
+        AcceptRideResult acceptResult = executeInTransaction(() -> {
+            Ride ride = rideRepository.findByIdForUpdate(rideId)
+                    .orElse(null);
 
-        if (ride == null) {
-            return ResponseEntity.status(HttpStatus.NOT_FOUND)
-                    .body(Map.of("message", "Ride not found"));
-        }
-
-        if (ride.getStatus() != Ride.RideStatus.REQUESTED
-                || ride.getDriver() != null) {
-            return ResponseEntity.status(HttpStatus.CONFLICT)
-                    .body(Map.of(
-                            "message",
-                            "Ride is no longer available or your availability changed"
-                    ));
-        }
-
-        LocalDateTime now = LocalDateTime.now();
-        if (!ride.isEligibleForDispatch(now)) {
-            return ResponseEntity.status(HttpStatus.CONFLICT)
-                    .body(Map.of(
-                            "message",
-                            "Scheduled rides cannot be accepted before their scheduled pickup time"
-                    ));
-        }
-
-        User driver = userRepository.findByIdForUpdate(
-                authenticatedUserId
-        ).orElse(null);
-
-        if (driver == null
-                || driver.getRole() != User.Role.DRIVER) {
-
-            return ResponseEntity.status(HttpStatus.NOT_FOUND)
-                    .body(Map.of("message", "Driver not found"));
-        }
-
-        if (!driver.isAvailable()) {
-            return ResponseEntity.status(HttpStatus.CONFLICT)
-                    .body(Map.of(
-                            "message",
-                            "You are offline. Go online to accept rides."
-                    ));
-        }
-
-        boolean alreadyBusy =
-                rideRepository.existsByDriverIdAndStatusIn(
-                        authenticatedUserId,
-                        ACTIVE_STATUSES
+            if (ride == null) {
+                return new AcceptRideResult(
+                        ResponseEntity.status(HttpStatus.NOT_FOUND)
+                                .body(Map.of("message", "Ride not found")),
+                        null,
+                        null
                 );
+            }
 
-        if (alreadyBusy) {
-            return ResponseEntity.status(HttpStatus.CONFLICT)
-                    .body(Map.of(
-                            "message",
-                            "You already have an active ride. Complete or cancel it before accepting another ride.",
-                            "workStatus",
-                            "BUSY"
-                    ));
+            if (ride.getStatus() != Ride.RideStatus.REQUESTED
+                    || ride.getDriver() != null) {
+                return new AcceptRideResult(
+                        ResponseEntity.status(HttpStatus.CONFLICT)
+                                .body(Map.of(
+                                        "message",
+                                        "Ride is no longer available or your availability changed"
+                                )),
+                        null,
+                        null
+                );
+            }
+
+            LocalDateTime now = LocalDateTime.now();
+            if (!ride.isEligibleForDispatch(now)) {
+                return new AcceptRideResult(
+                        ResponseEntity.status(HttpStatus.CONFLICT)
+                                .body(Map.of(
+                                        "message",
+                                        "Scheduled rides cannot be accepted before their scheduled pickup time"
+                                )),
+                        null,
+                        null
+                );
+            }
+
+            User driver = userRepository.findByIdForUpdate(
+                    authenticatedUserId
+            ).orElse(null);
+
+            if (driver == null
+                    || driver.getRole() != User.Role.DRIVER) {
+                return new AcceptRideResult(
+                        ResponseEntity.status(HttpStatus.NOT_FOUND)
+                                .body(Map.of("message", "Driver not found")),
+                        null,
+                        null
+                );
+            }
+
+            if (!driver.isAvailable()) {
+                return new AcceptRideResult(
+                        ResponseEntity.status(HttpStatus.CONFLICT)
+                                .body(Map.of(
+                                        "message",
+                                        "You are offline. Go online to accept rides."
+                                )),
+                        null,
+                        null
+                );
+            }
+
+            boolean alreadyBusy =
+                    rideRepository.existsByDriverIdAndStatusIn(
+                            authenticatedUserId,
+                            ACTIVE_STATUSES
+                    );
+
+            if (alreadyBusy) {
+                return new AcceptRideResult(
+                        ResponseEntity.status(HttpStatus.CONFLICT)
+                                .body(Map.of(
+                                        "message",
+                                        "You already have an active ride. Complete or cancel it before accepting another ride.",
+                                        "workStatus",
+                                        "BUSY"
+                                )),
+                        null,
+                        null
+                );
+            }
+
+            int updatedRows = rideRepository.assignDriverIfAvailable(
+                    rideId,
+                    driver,
+                    authenticatedUserId,
+                    Ride.RideStatus.REQUESTED,
+                    Ride.RideStatus.ACCEPTED,
+                    now
+            );
+
+            if (updatedRows == 0) {
+                return new AcceptRideResult(
+                        ResponseEntity.status(HttpStatus.CONFLICT)
+                                .body(Map.of(
+                                        "message",
+                                        "Ride is no longer available or your availability changed"
+                                )),
+                        null,
+                        null
+                );
+            }
+
+            return new AcceptRideResult(null, ride, driver);
+        });
+
+        if (acceptResult.errorResponse() != null) {
+            return acceptResult.errorResponse();
         }
 
-        int updatedRows = rideRepository.assignDriverIfAvailable(
-                rideId,
-                driver,
-                authenticatedUserId,
-                Ride.RideStatus.REQUESTED,
-                Ride.RideStatus.ACCEPTED,
-                now
-        );
+        Ride acceptedRide = acceptResult.ride();
+        User driver = acceptResult.driver();
 
-        if (updatedRows == 0) {
-            return ResponseEntity.status(HttpStatus.CONFLICT)
-                    .body(Map.of(
-                            "message",
-                            "Ride is no longer available or your availability changed"
-                    ));
+        if (notificationService != null) {
+            if (acceptedRide.isScheduled()) {
+                notificationService.notifyScheduledRideEligibleForRider(acceptedRide);
+                notificationService.notifyScheduledRideEligibleForDriver(acceptedRide, driver.getId());
+            }
+            notificationService.notifyRideAccepted(acceptedRide, driver);
         }
 
         return ResponseEntity.ok(Map.of(
@@ -727,6 +791,14 @@ public class RideController {
         Ride updatedRide = updateResult.updatedRide();
         User driver = updateResult.driver();
 
+        if (notificationService != null) {
+            if (updatedRide.getStatus() == Ride.RideStatus.ONGOING) {
+                notificationService.notifyRideStarted(updatedRide);
+            } else if (updatedRide.getStatus() == Ride.RideStatus.COMPLETED) {
+                notificationService.notifyRideCompleted(updatedRide);
+            }
+        }
+
         Ride nextRide = null;
 
         if (updatedRide.getStatus() == Ride.RideStatus.COMPLETED) {
@@ -766,7 +838,11 @@ public class RideController {
         return ResponseEntity.ok(response);
     }
 
-    private record CancelRideResult(ResponseEntity<?> errorResponse, Ride cancelledRide, Long freedDriverId) {}
+    private record CancelRideResult(
+            ResponseEntity<?> errorResponse,
+            Ride cancelledRide,
+            Long freedDriverId,
+            boolean cancelledByRider) {}
 
     @PutMapping("/{rideId}/cancel/{userId}")
     public ResponseEntity<?> cancelRide(
@@ -805,7 +881,8 @@ public class RideController {
                         ResponseEntity.status(HttpStatus.NOT_FOUND)
                                 .body(Map.of("message", "Ride not found")),
                         null,
-                        null
+                        null,
+                        false
                 );
             }
 
@@ -817,7 +894,8 @@ public class RideController {
                         ResponseEntity.status(HttpStatus.NOT_FOUND)
                                 .body(Map.of("message", "User not found")),
                         null,
-                        null
+                        null,
+                        false
                 );
             }
 
@@ -838,7 +916,8 @@ public class RideController {
                                         "Not authorized to cancel this ride"
                                 )),
                         null,
-                        null
+                        null,
+                        false
                 );
             }
 
@@ -851,7 +930,8 @@ public class RideController {
                                         "This ride cannot be cancelled"
                                 )),
                         null,
-                        null
+                        null,
+                        false
                 );
             }
 
@@ -865,7 +945,7 @@ public class RideController {
             ride.setStatus(Ride.RideStatus.CANCELLED);
 
             Ride savedRide = rideRepository.save(ride);
-            return new CancelRideResult(null, savedRide, freedDriverId);
+            return new CancelRideResult(null, savedRide, freedDriverId, isRider);
         });
 
         if (cancelResult.errorResponse() != null) {
@@ -874,6 +954,14 @@ public class RideController {
 
         Ride cancelledRide = cancelResult.cancelledRide();
         Long freedDriverId = cancelResult.freedDriverId();
+
+        if (notificationService != null) {
+            notificationService.notifyRideCancelled(
+                    cancelledRide,
+                    cancelResult.cancelledByRider(),
+                    freedDriverId
+            );
+        }
 
         Ride nextRide = null;
 

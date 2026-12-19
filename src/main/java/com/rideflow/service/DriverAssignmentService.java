@@ -39,18 +39,30 @@ public class DriverAssignmentService {
     private final RideRepository rideRepository;
     private final DriverLocationRepository locationRepository;
     private final TransactionTemplate transactionTemplate;
+    private final NotificationService notificationService;
 
     @Autowired
     public DriverAssignmentService(
             UserRepository userRepository,
             RideRepository rideRepository,
             DriverLocationRepository locationRepository,
-            TransactionTemplate transactionTemplate
+            TransactionTemplate transactionTemplate,
+            NotificationService notificationService
     ) {
         this.userRepository = userRepository;
         this.rideRepository = rideRepository;
         this.locationRepository = locationRepository;
         this.transactionTemplate = transactionTemplate;
+        this.notificationService = notificationService;
+    }
+
+    public DriverAssignmentService(
+            UserRepository userRepository,
+            RideRepository rideRepository,
+            DriverLocationRepository locationRepository,
+            TransactionTemplate transactionTemplate
+    ) {
+        this(userRepository, rideRepository, locationRepository, transactionTemplate, null);
     }
 
     public DriverAssignmentService(
@@ -58,7 +70,7 @@ public class DriverAssignmentService {
             RideRepository rideRepository,
             DriverLocationRepository locationRepository
     ) {
-        this(userRepository, rideRepository, locationRepository, null);
+        this(userRepository, rideRepository, locationRepository, null, null);
     }
 
     public static double calculateHaversineDistanceKm(
@@ -360,6 +372,9 @@ public class DriverAssignmentService {
             if (result.outcome() == AttemptOutcome.ASSIGNED) {
                 ride.setDriver(result.driver());
                 ride.setStatus(result.ride().getStatus());
+                if (notificationService != null) {
+                    notificationService.notifyDriverAssigned(result.ride(), result.driver());
+                }
                 return result.driver();
             }
 
@@ -449,7 +464,21 @@ public class DriverAssignmentService {
             }
             User driver = assignSingleRideFromCandidates(dueRide, false);
             if (driver != null) {
+                if (notificationService != null) {
+                    notificationService.notifyScheduledRideEligibleForRider(dueRide);
+                    notificationService.notifyScheduledRideEligibleForDriver(dueRide, driver.getId());
+                }
                 assigned.add(dueRide);
+            } else if (notificationService != null && isStillPending(dueRide.getId())) {
+                notificationService.notifyScheduledRideEligibleForRider(dueRide);
+                List<User> onlineDrivers =
+                        userRepository.findByRoleAndAvailableOrderByIdAsc(User.Role.DRIVER, true);
+                for (User onlineDriver : onlineDrivers) {
+                    notificationService.notifyScheduledRideEligibleForDriver(
+                            dueRide,
+                            onlineDriver.getId()
+                    );
+                }
             }
         }
         return assigned;
@@ -541,6 +570,16 @@ public class DriverAssignmentService {
                 );
 
                 if (result.outcome() == AttemptOutcome.ASSIGNED) {
+                    if (notificationService != null) {
+                        if (result.ride().isScheduled()) {
+                            notificationService.notifyScheduledRideEligibleForRider(result.ride());
+                            notificationService.notifyScheduledRideEligibleForDriver(
+                                    result.ride(),
+                                    result.driver().getId()
+                            );
+                        }
+                        notificationService.notifyDriverAssigned(result.ride(), result.driver());
+                    }
                     return result.ride();
                 }
 
