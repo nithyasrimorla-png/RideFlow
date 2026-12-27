@@ -5,6 +5,7 @@ import api from "./api/axiosInstance";
 
 import DriverLocationSharing from "./components/DriverLocationSharing";
 import NotificationCenter from "./components/NotificationCenter";
+import FareBreakdownSummary from "./components/FareBreakdownSummary";
 
 import {
   CarFront,
@@ -96,8 +97,11 @@ function RideCard({
   const rideId = ride.rideId ?? ride.id;
   const pickup = ride.pickupLocation || "Pickup location unavailable";
   const drop = ride.dropLocation || "Drop location unavailable";
-  const fare = ride.fare ?? ride.totalFare ?? 0;
   const status = ride.status || "REQUESTED";
+  const isFinalFare = Boolean(ride.fareFinalized || status === "COMPLETED");
+  const fare = isFinalFare
+    ? (ride.finalFare ?? ride.fare ?? ride.totalFare ?? 0)
+    : (ride.estimatedFare ?? ride.fare ?? ride.totalFare ?? 0);
   const riderName =
     ride.riderName || ride.rider?.name || "RideFlow Rider";
   const isScheduled = Boolean(ride.scheduled);
@@ -115,6 +119,12 @@ function RideCard({
             <span className={`driver-status status-${status.toLowerCase()}`}>
               {status.replaceAll("_", " ")}
             </span>
+            {ride.vehicleType && (
+              <span className="ride-vehicle-badge">
+                <CarFront size={13} />
+                {ride.vehicleLabel || ride.vehicleType}
+              </span>
+            )}
             {isScheduled && (
               <span className="driver-scheduled-badge">
                 <CalendarDays size={13} />
@@ -126,7 +136,7 @@ function RideCard({
         </div>
 
         <div className="driver-ride-fare">
-          <span>Estimated fare</span>
+          <span>{isFinalFare ? "Final fare" : "Estimated fare"}</span>
           <strong>{formatCurrency(fare)}</strong>
         </div>
       </div>
@@ -159,6 +169,14 @@ function RideCard({
           </div>
         </div>
       </div>
+
+      {ride.fareBreakdown && (
+        <FareBreakdownSummary
+          breakdown={ride.fareBreakdown}
+          isFinal={isFinalFare}
+          compact
+        />
+      )}
 
       <div className="driver-ride-bottom">
         <div className="driver-rider-info">
@@ -222,7 +240,10 @@ function ActiveRidePanel({ ride }) {
 
   const status = ride.status || "ACCEPTED";
   const rideId = ride.rideId ?? ride.id;
-  const fare = ride.fare ?? ride.totalFare ?? 0;
+  const isFinalFare = Boolean(ride.fareFinalized || status === "COMPLETED");
+  const fare = isFinalFare
+    ? (ride.finalFare ?? ride.fare ?? ride.totalFare ?? 0)
+    : (ride.estimatedFare ?? ride.fare ?? ride.totalFare ?? 0);
   const riderName =
     ride.riderName || ride.rider?.name || "RideFlow Rider";
 
@@ -286,9 +307,16 @@ function ActiveRidePanel({ ride }) {
           </div>
 
           <div>
-            <small>FARE</small>
+            <small>{isFinalFare ? "FINAL FARE" : "ESTIMATED FARE"}</small>
             <strong>{formatCurrency(fare)}</strong>
           </div>
+
+          {ride.vehicleType && (
+            <div>
+              <small>VEHICLE TYPE</small>
+              <strong>{ride.vehicleLabel || ride.vehicleType}</strong>
+            </div>
+          )}
 
           {ride.scheduled && ride.scheduledTime && (
             <div>
@@ -298,6 +326,14 @@ function ActiveRidePanel({ ride }) {
           )}
         </div>
       </div>
+
+      {ride.fareBreakdown && (
+        <FareBreakdownSummary
+          breakdown={ride.fareBreakdown}
+          isFinal={isFinalFare}
+          compact
+        />
+      )}
 
       <div className="driver-progress">
         <h3>Ride progress</h3>

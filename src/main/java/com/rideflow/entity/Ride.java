@@ -1,7 +1,11 @@
 
 package com.rideflow.entity;
 
+import com.rideflow.service.FareService;
 import jakarta.persistence.*;
+import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.type.SqlTypes;
+
 import java.time.LocalDateTime;
 
 @Entity
@@ -31,6 +35,38 @@ public class Ride {
     private Double pickupLongitude;
 
     private Double fare;
+
+    @Enumerated(EnumType.STRING)
+    @JdbcTypeCode(SqlTypes.VARCHAR)
+    @Column(name = "vehicle_type", length = 32)
+    private FareService.VehicleType vehicleType;
+
+    @Column(name = "distance_km")
+    private Double distanceKm;
+
+    @Column(name = "duration_minutes")
+    private Double durationMinutes;
+
+    @Column(name = "base_fare")
+    private Double baseFare;
+
+    @Column(name = "distance_fare")
+    private Double distanceFare;
+
+    @Column(name = "time_fare")
+    private Double timeFare;
+
+    @Column(name = "minimum_fare_adjustment")
+    private Double minimumFareAdjustment;
+
+    @Column(name = "estimated_fare")
+    private Double estimatedFare;
+
+    @Column(name = "final_fare")
+    private Double finalFare;
+
+    @Column(name = "fare_finalized")
+    private Boolean fareFinalized = Boolean.FALSE;
 
     @Enumerated(EnumType.STRING)
     private RideStatus status = RideStatus.REQUESTED;
@@ -104,6 +140,86 @@ public class Ride {
 
     public void setFare(Double fare) {
         this.fare = fare;
+    }
+
+    public FareService.VehicleType getVehicleType() {
+        return vehicleType;
+    }
+
+    public void setVehicleType(FareService.VehicleType vehicleType) {
+        this.vehicleType = vehicleType;
+    }
+
+    public Double getDistanceKm() {
+        return distanceKm;
+    }
+
+    public void setDistanceKm(Double distanceKm) {
+        this.distanceKm = distanceKm;
+    }
+
+    public Double getDurationMinutes() {
+        return durationMinutes;
+    }
+
+    public void setDurationMinutes(Double durationMinutes) {
+        this.durationMinutes = durationMinutes;
+    }
+
+    public Double getBaseFare() {
+        return baseFare;
+    }
+
+    public void setBaseFare(Double baseFare) {
+        this.baseFare = baseFare;
+    }
+
+    public Double getDistanceFare() {
+        return distanceFare;
+    }
+
+    public void setDistanceFare(Double distanceFare) {
+        this.distanceFare = distanceFare;
+    }
+
+    public Double getTimeFare() {
+        return timeFare;
+    }
+
+    public void setTimeFare(Double timeFare) {
+        this.timeFare = timeFare;
+    }
+
+    public Double getMinimumFareAdjustment() {
+        return minimumFareAdjustment;
+    }
+
+    public void setMinimumFareAdjustment(Double minimumFareAdjustment) {
+        this.minimumFareAdjustment = minimumFareAdjustment;
+    }
+
+    public Double getEstimatedFare() {
+        return estimatedFare;
+    }
+
+    public void setEstimatedFare(Double estimatedFare) {
+        this.estimatedFare = estimatedFare;
+    }
+
+    public Double getFinalFare() {
+        return finalFare;
+    }
+
+    public void setFinalFare(Double finalFare) {
+        this.finalFare = finalFare;
+    }
+
+    public boolean isFareFinalized() {
+        return Boolean.TRUE.equals(fareFinalized);
+    }
+
+    public void setFareFinalized(boolean fareFinalized) {
+        this.fareFinalized = fareFinalized;
     }
 
     public RideStatus getStatus() {

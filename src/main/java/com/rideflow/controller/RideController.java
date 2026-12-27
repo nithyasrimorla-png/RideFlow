@@ -180,12 +180,36 @@ public class RideController {
                         ));
             }
 
-            Map<String, Object> fareDetails =
-                    fareService.calculateFare(distanceKm);
+            double durationMinutes = 0.0;
+            if (request.get("durationMinutes") != null) {
+                try {
+                    durationMinutes = Double.parseDouble(
+                            request.get("durationMinutes").toString()
+                    );
+                } catch (NumberFormatException e) {
+                    return ResponseEntity.badRequest()
+                            .body(Map.of(
+                                    "message",
+                                    "Duration must be a valid number"
+                            ));
+                }
+                if (!Double.isFinite(durationMinutes) || durationMinutes < 0) {
+                    return ResponseEntity.badRequest()
+                            .body(Map.of(
+                                    "message",
+                                    "Duration must be zero or greater"
+                            ));
+                }
+            }
 
-            Double calculatedFare =
-                    ((Number) fareDetails.get("totalFare"))
-                            .doubleValue();
+            FareService.VehicleType vehicleType = request.get("vehicleType") != null
+                    ? FareService.VehicleType.fromValue(request.get("vehicleType").toString())
+                    : FareService.VehicleType.STANDARD;
+
+            FareService.FareBreakdown fareBreakdown =
+                    fareService.calculateFareBreakdown(distanceKm, durationMinutes, vehicleType);
+            Map<String, Object> fareDetails = fareBreakdown.toMap();
+            Double calculatedFare = fareBreakdown.totalFare();
 
             Double pickupLatitude = null;
             Double pickupLongitude = null;
@@ -294,6 +318,15 @@ public class RideController {
             ride.setPickupLocation(pickupLocation);
             ride.setDropLocation(dropLocation);
             ride.setFare(calculatedFare);
+            ride.setVehicleType(vehicleType);
+            ride.setDistanceKm(fareBreakdown.distanceKm());
+            ride.setDurationMinutes(fareBreakdown.durationMinutes());
+            ride.setBaseFare(fareBreakdown.baseFare());
+            ride.setDistanceFare(fareBreakdown.distanceFare());
+            ride.setTimeFare(fareBreakdown.timeFare());
+            ride.setMinimumFareAdjustment(fareBreakdown.minimumFareAdjustment());
+            ride.setEstimatedFare(calculatedFare);
+            ride.setFareFinalized(false);
             ride.setPickupLatitude(pickupLatitude);
             ride.setPickupLongitude(pickupLongitude);
             ride.setScheduled(isScheduled);
@@ -347,8 +380,13 @@ public class RideController {
                 response.put("pickupLatitude", savedRide.getPickupLatitude());
                 response.put("pickupLongitude", savedRide.getPickupLongitude());
             }
-            response.put("distanceKm", distanceKm);
+            response.put("distanceKm", savedRide.getDistanceKm() != null ? savedRide.getDistanceKm() : distanceKm);
+            response.put("durationMinutes", savedRide.getDurationMinutes() != null ? savedRide.getDurationMinutes() : durationMinutes);
+            response.put("vehicleType", vehicleType.name());
+            response.put("vehicleLabel", vehicleType.getDisplayName());
             response.put("fare", savedRide.getFare());
+            response.put("estimatedFare", savedRide.getEstimatedFare());
+            response.put("fareFinalized", savedRide.isFareFinalized());
             response.put("fareBreakdown", fareDetails);
             response.put("status", savedRide.getStatus().toString());
 
@@ -768,6 +806,14 @@ public class RideController {
             } else if ("COMPLETED".equalsIgnoreCase(newStatus)
                     && currentStatus == Ride.RideStatus.ONGOING) {
                 ride.setStatus(Ride.RideStatus.COMPLETED);
+                Double finalizedFare = ride.getEstimatedFare() != null
+                        ? ride.getEstimatedFare()
+                        : ride.getFare();
+                if (finalizedFare != null) {
+                    ride.setFinalFare(finalizedFare);
+                    ride.setFare(finalizedFare);
+                }
+                ride.setFareFinalized(true);
             } else {
                 return new StatusUpdateResult(
                         ResponseEntity.badRequest()
@@ -825,6 +871,12 @@ public class RideController {
         response.put("rideId", updatedRide.getId());
         response.put("status", updatedRide.getStatus().toString());
         response.put("workStatus", workStatus);
+        response.put("fare", updatedRide.getFare());
+        response.put("estimatedFare", updatedRide.getEstimatedFare() != null ? updatedRide.getEstimatedFare() : updatedRide.getFare());
+        if (updatedRide.getFinalFare() != null) {
+            response.put("finalFare", updatedRide.getFinalFare());
+        }
+        response.put("fareFinalized", updatedRide.isFareFinalized());
 
         if (nextRide != null) {
             response.put("nextRideId", nextRide.getId());
@@ -988,7 +1040,45 @@ public class RideController {
         return ResponseEntity.ok(response);
     }
 
+    private Map<String, Object> buildPersistedFareBreakdown(
+            Ride ride,
+            FareService.VehicleType vehicleType,
+            Double totalFare) {
+        if (ride.getBaseFare() == null) {
+            return null;
+        }
+        Map<String, Object> breakdown = new HashMap<>();
+        breakdown.put("vehicleType", vehicleType.name());
+        breakdown.put("vehicleLabel", vehicleType.getDisplayName());
+        breakdown.put("distanceKm", ride.getDistanceKm());
+        breakdown.put("durationMinutes", ride.getDurationMinutes() != null ? ride.getDurationMinutes() : 0.0);
+        breakdown.put("baseFare", ride.getBaseFare());
+        breakdown.put("ratePerKm", vehicleType.getRatePerKm());
+        breakdown.put("distanceFare", ride.getDistanceFare() != null ? ride.getDistanceFare() : 0.0);
+        breakdown.put("ratePerMinute", vehicleType.getRatePerMinute());
+        breakdown.put("timeFare", ride.getTimeFare() != null ? ride.getTimeFare() : 0.0);
+        breakdown.put("minimumFare", vehicleType.getMinimumFare());
+        breakdown.put("minimumFareAdjustment", ride.getMinimumFareAdjustment() != null ? ride.getMinimumFareAdjustment() : 0.0);
+        breakdown.put("totalFare", totalFare);
+        breakdown.put("currency", FareService.CURRENCY);
+        return breakdown;
+    }
+
     private Map<String, Object> convertRideToResponse(Ride ride) {
+
+        FareService.VehicleType effectiveVehicleType =
+                ride.getVehicleType() != null
+                        ? ride.getVehicleType()
+                        : FareService.VehicleType.STANDARD;
+        boolean fareFinalized = ride.isFareFinalized()
+                || ride.getStatus() == Ride.RideStatus.COMPLETED;
+        Double estimatedFare = ride.getEstimatedFare() != null
+                ? ride.getEstimatedFare()
+                : ride.getFare();
+        Double finalFare = fareFinalized
+                ? (ride.getFinalFare() != null ? ride.getFinalFare() : ride.getFare())
+                : null;
+        Double displayFare = finalFare != null ? finalFare : estimatedFare;
 
         Map<String, Object> response = new HashMap<>();
         response.put("rideId", ride.getId());
@@ -998,7 +1088,25 @@ public class RideController {
                 : "Not assigned");
         response.put("pickupLocation", ride.getPickupLocation());
         response.put("dropLocation", ride.getDropLocation());
-        response.put("fare", ride.getFare());
+        response.put("fare", displayFare);
+        response.put("estimatedFare", estimatedFare);
+        if (finalFare != null) {
+            response.put("finalFare", finalFare);
+        }
+        response.put("fareFinalized", fareFinalized);
+        response.put("vehicleType", effectiveVehicleType.name());
+        response.put("vehicleLabel", effectiveVehicleType.getDisplayName());
+        if (ride.getDistanceKm() != null) {
+            response.put("distanceKm", ride.getDistanceKm());
+        }
+        if (ride.getDurationMinutes() != null) {
+            response.put("durationMinutes", ride.getDurationMinutes());
+        }
+        Map<String, Object> fareBreakdown =
+                buildPersistedFareBreakdown(ride, effectiveVehicleType, displayFare);
+        if (fareBreakdown != null) {
+            response.put("fareBreakdown", fareBreakdown);
+        }
         response.put("status", ride.getStatus().toString());
         response.put("createdAt", ride.getCreatedAt().toString());
         response.put("scheduled", ride.isScheduled());

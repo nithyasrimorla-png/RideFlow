@@ -23,10 +23,46 @@ import RideLocationPicker from "./components/RideLocationPicker";
 import RiderLiveTracking from "./components/RiderLiveTracking";
 import RideReviewSection from "./components/RideReviewSection";
 import NotificationCenter from "./components/NotificationCenter";
+import FareBreakdownSummary from "./components/FareBreakdownSummary";
 
 const RIDE_API = "/rides";
 const FARE_API = "/fares";
 const REFRESH_INTERVAL = 15000;
+
+const DEFAULT_VEHICLE_RATES = [
+  {
+    vehicleType: "AUTO",
+    vehicleLabel: "Auto",
+    baseFare: 30,
+    ratePerKm: 9,
+    ratePerMinute: 1,
+    minimumFare: 35,
+  },
+  {
+    vehicleType: "STANDARD",
+    vehicleLabel: "Standard",
+    baseFare: 40,
+    ratePerKm: 12,
+    ratePerMinute: 0,
+    minimumFare: 50,
+  },
+  {
+    vehicleType: "SEDAN",
+    vehicleLabel: "Sedan",
+    baseFare: 55,
+    ratePerKm: 15,
+    ratePerMinute: 2,
+    minimumFare: 75,
+  },
+  {
+    vehicleType: "SUV",
+    vehicleLabel: "SUV",
+    baseFare: 75,
+    ratePerKm: 19,
+    ratePerMinute: 2.5,
+    minimumFare: 100,
+  },
+];
 
 const RIDE_STEPS = [
   "REQUESTED",
@@ -142,6 +178,9 @@ function RiderDashboard({ user, onLogout }) {
   const [pickupLocation, setPickupLocation] = useState("");
   const [dropLocation, setDropLocation] = useState("");
   const [distanceKm, setDistanceKm] = useState("");
+  const [durationMinutes, setDurationMinutes] = useState(0);
+  const [vehicleType, setVehicleType] = useState("STANDARD");
+  const [vehicleRates, setVehicleRates] = useState(DEFAULT_VEHICLE_RATES);
   const [pickupCoordinates, setPickupCoordinates] = useState(null);
   const [bookingType, setBookingType] = useState("NOW");
   const [scheduledDate, setScheduledDate] = useState("");
@@ -173,6 +212,7 @@ function RiderDashboard({ user, onLogout }) {
       setPickupLocation("");
       setDropLocation("");
       setDistanceKm("");
+      setDurationMinutes(0);
       setPickupCoordinates(null);
       return;
     }
@@ -187,6 +227,7 @@ function RiderDashboard({ user, onLogout }) {
     );
 
     setDistanceKm(String(route.distanceKm));
+    setDurationMinutes(Number(route.durationMinutes) || 0);
 
     if (Array.isArray(route.pickup) && route.pickup.length === 2) {
       setPickupCoordinates({
@@ -247,6 +288,68 @@ function RiderDashboard({ user, onLogout }) {
     },
     [user?.userId]
   );
+
+  // Fetch backend-configured vehicle rate cards on mount.
+  useEffect(() => {
+    let active = true;
+    api
+      .get(`${FARE_API}/rates`)
+      .then((response) => {
+        if (active && Array.isArray(response.data) && response.data.length > 0) {
+          setVehicleRates(response.data);
+        }
+      })
+      .catch(() => {
+        // Keep fallback rates matching backend defaults until next successful request.
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Automatically recalculate estimated fare whenever route or vehicle type changes.
+  useEffect(() => {
+    const distance = Number(distanceKm);
+    if (
+      !pickupLocation ||
+      !dropLocation ||
+      pickupLocation === dropLocation ||
+      !Number.isFinite(distance) ||
+      distance <= 0
+    ) {
+      setFare(null);
+      return;
+    }
+
+    let cancelled = false;
+    setLoadingFare(true);
+
+    api
+      .post(`${FARE_API}/calculate`, {
+        distanceKm: distance,
+        durationMinutes: Number(durationMinutes) || 0,
+        vehicleType,
+      })
+      .then((response) => {
+        if (!cancelled) {
+          setFare(response.data);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setFare(null);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoadingFare(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [pickupLocation, dropLocation, distanceKm, durationMinutes, vehicleType]);
 
   // Initial load and automatic ride history refresh.
   useEffect(() => {
@@ -353,7 +456,11 @@ function RiderDashboard({ user, onLogout }) {
     try {
       const response = await api.post(
         `${FARE_API}/calculate`,
-        { distanceKm: distance }
+        {
+          distanceKm: distance,
+          durationMinutes: Number(durationMinutes) || 0,
+          vehicleType,
+        }
       );
 
       setFare(response.data);
@@ -399,6 +506,8 @@ function RiderDashboard({ user, onLogout }) {
         pickupLocation,
         dropLocation,
         distanceKm: Number(distanceKm),
+        durationMinutes: Number(durationMinutes) || 0,
+        vehicleType,
         bookingType,
         scheduled: bookingType === "SCHEDULED",
       };
@@ -433,6 +542,8 @@ function RiderDashboard({ user, onLogout }) {
       setPickupLocation("");
       setDropLocation("");
       setDistanceKm("");
+      setDurationMinutes(0);
+      setVehicleType("STANDARD");
       setFare(null);
       setPickupCoordinates(null);
       setBookingType("NOW");
@@ -529,6 +640,12 @@ function RiderDashboard({ user, onLogout }) {
   const renderRideItem = (ride) => {
     const canCancel = ["REQUESTED", "ACCEPTED"].includes(ride.status);
     const isCanceling = cancelingRideId === ride.rideId;
+    const isFinalFare = Boolean(
+      ride.fareFinalized || ride.status === "COMPLETED"
+    );
+    const displayFare = isFinalFare
+      ? (ride.finalFare ?? ride.fare)
+      : (ride.estimatedFare ?? ride.fare);
 
     return (
       <article
@@ -541,6 +658,12 @@ function RiderDashboard({ user, onLogout }) {
         <div className="ride-history-top">
           <div className="ride-id-group">
             <span className="ride-id">Ride #{ride.rideId}</span>
+            {ride.vehicleType && (
+              <span className="ride-vehicle-badge">
+                <CarFront size={13} />
+                {ride.vehicleLabel || ride.vehicleType}
+              </span>
+            )}
             {ride.scheduled && (
               <span className="ride-scheduled-badge">
                 <CalendarDays size={13} />
@@ -580,8 +703,19 @@ function RiderDashboard({ user, onLogout }) {
         <div className="ride-history-bottom">
           <span>Booked {formatDate(ride.createdAt)}</span>
 
-          <strong>{formatCurrency(ride.fare)}</strong>
+          <div className="ride-fare-label-group">
+            <small>{isFinalFare ? "Final fare" : "Estimated fare"}</small>
+            <strong>{formatCurrency(displayFare)}</strong>
+          </div>
         </div>
+
+        {ride.fareBreakdown && (
+          <FareBreakdownSummary
+            breakdown={ride.fareBreakdown}
+            isFinal={isFinalFare}
+            compact
+          />
+        )}
 
         <div className="ride-driver-name">
           <UserRound size={15} />
@@ -769,6 +903,46 @@ function RiderDashboard({ user, onLogout }) {
               resetKey={mapResetKey}
             />
 
+            <div className="vehicle-type-section">
+              <span className="booking-type-label">Vehicle type</span>
+              <div
+                className="vehicle-type-grid"
+                role="radiogroup"
+                aria-label="Vehicle type"
+              >
+                {vehicleRates.map((rate) => {
+                  const selected = vehicleType === rate.vehicleType;
+                  return (
+                    <button
+                      key={rate.vehicleType}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      className={`vehicle-type-option ${
+                        selected ? "active" : ""
+                      }`}
+                      onClick={() => {
+                        setVehicleType(rate.vehicleType);
+                        setError("");
+                      }}
+                    >
+                      <div className="vehicle-type-header">
+                        <CarFront size={16} />
+                        <strong>{rate.vehicleLabel || rate.vehicleType}</strong>
+                      </div>
+                      <small>
+                        {formatCurrency(rate.baseFare)} base +{" "}
+                        {formatCurrency(rate.ratePerKm)}/km
+                        {Number(rate.ratePerMinute) > 0
+                          ? ` + ${formatCurrency(rate.ratePerMinute)}/min`
+                          : ""}
+                      </small>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
             <div className="booking-type-section">
               <span className="booking-type-label">Booking type</span>
               <div
@@ -877,10 +1051,14 @@ function RiderDashboard({ user, onLogout }) {
                 <Route size={17} />
 
                 <div>
-                  <strong>Driving distance</strong>
+                  <strong>Driving distance &amp; time</strong>
                   <span>
                     {distanceKm
-                      ? `${distanceKm} km`
+                      ? `${distanceKm} km${
+                          durationMinutes > 0
+                            ? ` · ~${Math.max(1, Math.round(durationMinutes))} min`
+                            : ""
+                        }`
                       : "Waiting for route"}
                   </span>
                 </div>
@@ -899,7 +1077,11 @@ function RiderDashboard({ user, onLogout }) {
                   !distanceKm
                 }
               >
-                {loadingFare ? "Calculating..." : "Calculate fare"}
+                {loadingFare
+                  ? "Calculating estimate..."
+                  : fare
+                    ? "Refresh fare estimate"
+                    : "Calculate estimated fare"}
 
                 {!loadingFare && <ArrowRight size={18} />}
               </button>
@@ -909,7 +1091,7 @@ function RiderDashboard({ user, onLogout }) {
               <div className="fare-result">
                 <div className="fare-result-heading">
                   <div>
-                    <span>ESTIMATED FARE</span>
+                    <span>ESTIMATED FARE (UNTIL COMPLETED)</span>
 
                     <strong>
                       {formatCurrency(fare.totalFare)}
@@ -919,26 +1101,7 @@ function RiderDashboard({ user, onLogout }) {
                   <Wallet size={25} />
                 </div>
 
-                <div className="fare-breakdown">
-                  <div>
-                    <span>Distance</span>
-                    <strong>{fare.distanceKm} km</strong>
-                  </div>
-
-                  <div>
-                    <span>Base fare</span>
-                    <strong>
-                      {formatCurrency(fare.baseFare)}
-                    </strong>
-                  </div>
-
-                  <div>
-                    <span>Distance fare</span>
-                    <strong>
-                      {formatCurrency(fare.distanceFare)}
-                    </strong>
-                  </div>
-                </div>
+                <FareBreakdownSummary breakdown={fare} isFinal={false} />
 
                 <button
                   type="button"

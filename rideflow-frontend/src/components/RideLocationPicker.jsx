@@ -59,6 +59,7 @@ function RideLocationPicker({ onRouteChange, resetKey }) {
 
   const [routeCoordinates, setRouteCoordinates] = useState([]);
   const [distanceKm, setDistanceKm] = useState(null);
+  const [durationMinutes, setDurationMinutes] = useState(null);
   const [loadingRoute, setLoadingRoute] = useState(false);
   const [routeError, setRouteError] = useState("");
 
@@ -79,6 +80,7 @@ function RideLocationPicker({ onRouteChange, resetKey }) {
 
     setRouteCoordinates([]);
     setDistanceKm(null);
+    setDurationMinutes(null);
     setLoadingRoute(false);
     setRouteError("");
 
@@ -101,6 +103,7 @@ function RideLocationPicker({ onRouteChange, resetKey }) {
 
       setRouteCoordinates([]);
       setDistanceKm(null);
+      setDurationMinutes(null);
       setRouteData(null);
 
       onRouteChange?.(null);
@@ -122,6 +125,7 @@ function RideLocationPicker({ onRouteChange, resetKey }) {
 
     setRouteCoordinates([]);
     setDistanceKm(null);
+    setDurationMinutes(null);
     setRouteData(null);
 
     setRouteError("");
@@ -227,6 +231,7 @@ function RideLocationPicker({ onRouteChange, resetKey }) {
       setLoadingRoute(true);
       setRouteError("");
       setDistanceKm(null);
+      setDurationMinutes(null);
       setRouteCoordinates([]);
       setRouteData(null);
 
@@ -258,6 +263,9 @@ function RideLocationPicker({ onRouteChange, resetKey }) {
         const calculatedDistance = Number(
           (route.distance / 1000).toFixed(2)
         );
+        const calculatedDurationMinutes = Number.isFinite(route.duration)
+          ? Number((route.duration / 60).toFixed(1))
+          : 0;
 
         const coordinates = route.geometry.coordinates.map(
           ([longitude, latitude]) => [latitude, longitude]
@@ -265,11 +273,13 @@ function RideLocationPicker({ onRouteChange, resetKey }) {
 
         setRouteCoordinates(coordinates);
         setDistanceKm(calculatedDistance);
+        setDurationMinutes(calculatedDurationMinutes);
 
         setRouteData({
           pickup,
           destination,
           distanceKm: calculatedDistance,
+          durationMinutes: calculatedDurationMinutes,
         });
       } catch (error) {
         if (error.name !== "AbortError") {
@@ -415,7 +425,12 @@ function RideLocationPicker({ onRouteChange, resetKey }) {
       {distanceKm !== null && (
         <div className="ride-map-distance">
           <span>Estimated road distance</span>
-          <strong>{distanceKm} km</strong>
+          <strong>
+            {distanceKm} km
+            {durationMinutes !== null && durationMinutes > 0
+              ? ` · ~${Math.max(1, Math.round(durationMinutes))} min`
+              : ""}
+          </strong>
         </div>
       )}
 
